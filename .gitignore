@@ -1,0 +1,6 @@
+node_modules/
+dist/
+.bridge-state.json
+.bridge-state.json.tmp
+*.log
+.DS_Store
