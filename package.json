@@ -28,10 +28,10 @@
     "mentions",
     "external-assistants",
     "autocomplete",
-    "webhooks",
     "http-api",
-    "mcp",
-    "bridge"
+    "bridge",
+    "sqlite",
+    "cli"
   ],
   "engines": {
     "node": ">=22.0.0",

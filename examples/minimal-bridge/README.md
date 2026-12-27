@@ -37,5 +37,5 @@ node examples/minimal-bridge/bridge.mjs --once
 | `ASSISTANT_ID` | `reviewer` | Assistant `id` configured in `bb plugin config assistant-mentions`. |
 | `POLL_INTERVAL_MS` | `2000` | Poll interval in milliseconds (minimum `500`). |
 | `STATE_FILE` | `.bridge-state.json` | Local cursor & handled claim IDs file (set empty to disable persistence). |
-| `BRIDGE_WEBHOOK_URL` | *(empty)* | Optional webhook endpoint returning `{ "text": "..." }` (connect any LLM, Slack/Telegram bot, or MCP bridge). |
+| `BRIDGE_WEBHOOK_URL` | *(empty)* | Optional HTTP endpoint returning `{ "text": "..." }` (connect any LLM or chat bot). |
 | `BRIDGE_ONCE` | `0` | Set to `1` (or pass `--once`) to exit after one poll pass. |

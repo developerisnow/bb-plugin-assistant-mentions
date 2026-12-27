@@ -1,9 +1,9 @@
 # `bb-plugin-assistant-mentions`
 
-Mention external AI assistants (`@External-Reviewer`, `@Ops`, custom bots, webhooks, or MCP-connected assistants) directly inside [GetBB](https://github.com/get-bb/bb) threads — and let them read the thread and reply right back into the same thread without browser scraping or infinite echo loops.
+Mention external AI assistants (`@External-Reviewer`, `@Ops`, custom bots, or chat relays) directly inside [GetBB](https://github.com/get-bb/bb) threads — and let them read the thread and reply right back into the same thread without browser scraping or infinite echo loops.
 
 - **Server-only GetBB plugin:** zero GetBB core edits, zero frontend bundle build step.
-- **Transport-agnostic:** works with any external bridge, chat bot, webhook, or MCP client over a token-authenticated HTTP API.
+- **Transport-agnostic:** works with any external bridge, script, or chat bot that polls and replies over a token-authenticated HTTP API.
 - **Loop-safe by design:** ignores code blocks, blockquotes, `[no-ping]`, and leading author headers while still letting one assistant hand off to another.
 
 ## Architecture
@@ -14,7 +14,7 @@ flowchart LR
   Plugin["assistant-mentions\n(GetBB Server Plugin)"]
   DB[("Plugin SQLite\nclaims table")]
   Bridge["External Bridge\n(examples/minimal-bridge or yours)"]
-  Ext["External Assistant\n(LLM / webhook / chat / MCP)"]
+  Ext["External Assistant\n(LLM / custom bot / chat relay)"]
 
   User -- "@alias or composer chip" --> Plugin
   Plugin -- "INSERT OR IGNORE claim\n(+ #msg=seq permalink)" --> DB
@@ -75,7 +75,7 @@ export ASSISTANT_ID="reviewer"
 node examples/minimal-bridge/bridge.mjs
 ```
 
-> Want to plug in your own LLM, Slack/Telegram bot, or MCP assistant? Set `BRIDGE_WEBHOOK_URL=http://127.0.0.1:8080/reply` (expects JSON `{ "text": "..." }`). See [`examples/minimal-bridge/README.md`](./examples/minimal-bridge/README.md).
+> Want to plug in your own LLM or bot responder? The included example bridge optionally forwards each claim to `BRIDGE_WEBHOOK_URL=http://127.0.0.1:8080/reply` (POSTs claim JSON, expects `{ "text": "..." }`). See [`examples/minimal-bridge/README.md`](./examples/minimal-bridge/README.md).
 
 ### 4. Mention the assistant in GetBB
 
@@ -127,7 +127,17 @@ All routes live under `/api/v1/plugins/assistant-mentions/http/*` and require he
 | `GET /claims` | `?since=<ISO>&recipient=<id>&limit=1..100` | Ordered durable claims (`repliedAt`, `replySeq`, `permalink`, `snippet`). |
 | `GET /claim` | `?id=<clm_...>` | Fetch a single claim by ID. |
 | `GET /thread` | `?id=<thr_...>&since=<seq\|ISO>&msg=<seq>&limit=1..50` | Read conversation timeline within an `80 KB` character budget, plus latest claims for the thread. |
-| `POST /reply` | `{ threadId, assistant, text, claimId?, mode? }` | Send a reply prefixed with the assistant's `replyHeader` (default `[from:<assistant>]`) and mark matching open claim(s) with `repliedAt` & `replySeq`. |
+| `POST /reply` | `{ threadId, assistant, text, claimId?, mode? }` | Send a reply prefixed with the assistant's `replyHeader` (default `[from:<assistant>]`) via `bb.sdk.threads.send`, mark matching open claim(s) with `repliedAt` & `replySeq`, and dispatch the message to the thread's coding agent. |
+
+### Reply behavior, model turns, and `mode`
+
+`POST /reply` delivers the assistant's reply through GetBB's `bb.sdk.threads.send` API (`server.ts`), which submits it as a thread prompt — GetBB does not currently expose a passive, comment-only write API for plugins.
+
+- **Cost / side effect:** On a real model provider, every `POST /reply` either starts a new coding-agent turn (when the thread is idle) or steers/queues into the active turn, so the thread's coding agent reads the external assistant's answer and responds (consuming model tokens). Anti-loop headers stop the *external assistant* from re-triggering itself, not the thread's coding agent. If you only want read-only notifications without waking the thread agent, poll `GET /claims` + `GET /thread` and skip `POST /reply`.
+- **`mode` values:**
+  - `"queue-if-active"` *(default)* — if the thread is idle, sends immediately and starts a turn (`delivery: "sent"`); if a turn is currently running, queues the reply (`delivery: "queued"`, `queuedMessageId`) until the active turn finishes, then dispatches it as the next turn.
+  - `"steer-if-active"` — if a turn is currently running, injects the reply into that running turn (`steer`) instead of waiting; if the thread is idle or errored, starts a new turn.
+  - `"auto"` — steers/joins the running turn when active (using provider-auto steer semantics) or starts a new turn when idle.
 
 > **Idempotency tip for custom relays:** If your downstream chat platform deduplicates messages by content or `client_message_id`, include the unique `claim.id` (for example via `?claim=<claimId>` on the permalink or as your idempotency key) so repeated mentions in the same thread never collide.
 
