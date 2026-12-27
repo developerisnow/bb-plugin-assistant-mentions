@@ -6,6 +6,14 @@ Mention external AI assistants (`@External-Reviewer`, `@Ops`, custom bots, or ch
 - **Transport-agnostic:** works with any external bridge, script, or chat bot that polls and replies over a token-authenticated HTTP API.
 - **Loop-safe by design:** ignores code blocks, blockquotes, `[no-ping]`, and leading author headers while still letting one assistant hand off to another.
 
+## Screenshots
+
+![Composer @ autocomplete for external assistants](./screenshots/mention-autocomplete.png)
+
+![External assistant reply delivered in the same thread](./screenshots/thread-reply.png)
+
+> **Demo note:** These screenshots show a local demo thread with scripted agent and reviewer replies to illustrate the mention-to-reply workflow — not a live test run against a production codebase.
+
 ## Architecture
 
 ```mermaid
