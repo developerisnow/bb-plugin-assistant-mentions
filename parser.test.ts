@@ -258,6 +258,7 @@ test("fitness: generic plugin files ship empty defaults with zero private IPs or
     "reply-header.ts",
     "server.ts",
     "skills/assistant-mentions/SKILL.md",
+    "PLUGIN_OVERVIEW.md",
     "README.md",
     "CONTRIBUTING.md",
     "LICENSE",

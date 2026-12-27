@@ -3,7 +3,7 @@
   "version": "0.5.0",
   "license": "MIT",
   "type": "module",
-  "description": "GetBB server plugin for @mentioning external assistants in threads, recording durable SQLite claims, and receiving loop-safe replies over a token-authenticated HTTP API.",
+  "description": "Mention external AI assistants in GetBB threads with @ autocomplete, durable SQLite claims, and loop-safe HTTP replies.",
   "homepage": "https://github.com/developerisnow/bb-plugin-assistant-mentions#readme",
   "bugs": {
     "url": "https://github.com/developerisnow/bb-plugin-assistant-mentions/issues"
@@ -18,16 +18,20 @@
     "parser.ts",
     "reply-header.ts",
     "skills",
+    "screenshots",
+    "PLUGIN_OVERVIEW.md",
     "README.md",
     "LICENSE"
   ],
   "keywords": [
-    "getbb",
     "bb-plugin",
     "mentions",
-    "assistants",
-    "ai-agents",
-    "mcp"
+    "external-assistants",
+    "autocomplete",
+    "webhooks",
+    "http-api",
+    "mcp",
+    "bridge"
   ],
   "engines": {
     "node": ">=22.0.0",
@@ -36,13 +40,24 @@
   },
   "bb": {
     "name": "Assistant Mentions",
-    "description": "Detect @mentions of external assistants in GetBB threads, provide composer @ autocomplete, and expose a token-authenticated claims, read, and reply API.",
+    "description": "Mention external AI assistants in threads with @ autocomplete, queue claims in SQLite, and post loop-safe replies over HTTP.",
     "branding": {
       "icon": "Bell"
     },
     "server": "./server.ts",
     "skills": [
       "skills"
+    ]
+  },
+  "bbMarketplace": {
+    "category": "agents-and-providers",
+    "secondaryCategories": [
+      "notifications",
+      "thread-content"
+    ],
+    "screenshots": [
+      "./screenshots/mention-autocomplete.png",
+      "./screenshots/thread-reply.png"
     ]
   },
   "scripts": {
@@ -54,7 +69,7 @@
     "zod": "^4.6.5"
   },
   "devDependencies": {
-    "@get-bb/plugin-sdk": "0.6.329",
+    "@get-bb/plugin-sdk": "0.6.336",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.0.0",
     "better-sqlite3": "^12.0.0",
