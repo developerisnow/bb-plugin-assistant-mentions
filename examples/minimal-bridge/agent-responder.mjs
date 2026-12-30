@@ -185,10 +185,20 @@ export function createCliAgentResponder(options) {
 
     if (agent === "codex") {
       const cmd = options.binPath || findBinary("codex", envPath) || "codex";
+      const reasoning = String(options.reasoningEffort || process.env.BRIDGE_CODEX_REASONING || "low").trim();
       const tempDir = mkdtempSync(join(tmpdir(), "bb-am-codex-"));
       const outFile = join(tempDir, "reply.txt");
       try {
-        const args = ["exec", "--skip-git-repo-check", "-s", "read-only", "-o", outFile, "-"];
+        const args = [
+          "exec",
+          "--skip-git-repo-check",
+          "-s",
+          "read-only",
+          ...(reasoning ? ["-c", `model_reasoning_effort="${reasoning}"`] : []),
+          "-o",
+          outFile,
+          "-",
+        ];
         const { stdout } = await runSubprocess({ cmd, args, stdinText: prompt, timeoutMs, env, spawnImpl });
         const fromFile = existsSync(outFile) ? readFileSync(outFile, "utf8").trim() : "";
         const text = (fromFile || stdout.trim()).slice(0, MAX_OUTPUT_CHARS);

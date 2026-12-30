@@ -109,6 +109,7 @@ Run a real mention right in this thread so the user sees the reply land live:
 3. When the `[From: <Name>]` reply wakes this thread:
    - Run `bb assistant-mentions list --recipient "<ASSISTANT_ID>" --limit 5 --json` and confirm the claim has non-null `repliedAt` and `replySeq`, and that the assistant's own reply created **0** echo claims.
    - Report the verified result to the user without mentioning `@<Alias>` again (wrap examples in backticks like `` `@Codex` `` so you do not start a second ping).
+4. If the reply does not arrive or the user asks why it failed, run `service.mjs status --assistant "<ASSISTANT_ID>"` and inspect `logTail` (for example an expired CLI login such as `claude auth login` or `codex login`). Never print the plugin token while troubleshooting.
 
 ## 6. Always Give One-Command Stop & Uninstall
 
