@@ -40,6 +40,7 @@ const URL_RE = /https?:\/\/[^\s"'`)<>]+/gi;
 const ALLOWED_HOSTS = new Set([
   "github.com",
   "bb.example.com",
+  "www.apple.com",
   "127.0.0.1:38886",
   "127.0.0.1:8080",
   "localhost:38886",
@@ -261,11 +262,16 @@ test("fitness: generic plugin files ship empty defaults with zero private IPs or
     "server.ts",
     "server.test.ts",
     "skills/assistant-mentions/SKILL.md",
+    "skills/assistant-mentions-setup/SKILL.md",
+    "docs/ru/quickstart.md",
     "PLUGIN_OVERVIEW.md",
     "README.md",
     "CONTRIBUTING.md",
     "LICENSE",
+    "examples/minimal-bridge/agent-responder.mjs",
     "examples/minimal-bridge/bridge.mjs",
+    "examples/minimal-bridge/service-helpers.mjs",
+    "examples/minimal-bridge/service.mjs",
     "examples/minimal-bridge/README.md",
   ]) {
     const content = readFileSync(join(HERE, rel), "utf8");
