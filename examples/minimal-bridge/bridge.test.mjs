@@ -166,7 +166,9 @@ test("createCliAgentResponder invokes claude and codex with safe read-only args 
   }
 
   const prev = process.env.CLAUDECODE;
+  const prevOauth = process.env.CLAUDE_CODE_OAUTH_TOKEN;
   process.env.CLAUDECODE = "1";
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = "oauth_test_preserve";
   try {
     const claim = { id: "clm_1", threadId: "thr_1", threadTitle: "Review", matchedAlias: "@Claude", snippet: "Check" };
     assert.match(buildAssistantPrompt({ claim, thread: { title: "Review" }, messages: [], assistantId: "claude" }), /<thread_context>/);
@@ -175,6 +177,7 @@ test("createCliAgentResponder invokes claude and codex with safe read-only args 
     assert.equal(r1, "Claude clean stdout reply");
     assert.deepEqual(calls[0].args, ["-p", "--output-format", "text", "--no-session-persistence", "--tools", ""]);
     assert.equal("CLAUDECODE" in calls[0].env, false);
+    assert.equal(calls[0].env.CLAUDE_CODE_OAUTH_TOKEN, "oauth_test_preserve");
 
     const r2 = await createCliAgentResponder({ agent: "codex", assistantId: "codex", binPath: "/usr/local/bin/codex", spawnImpl: fakeSpawn })({ claim, thread: { title: "Review" }, messages: [] });
     assert.equal(r2, "Codex clean file reply");
@@ -183,6 +186,8 @@ test("createCliAgentResponder invokes claude and codex with safe read-only args 
   } finally {
     if (prev === undefined) delete process.env.CLAUDECODE;
     else process.env.CLAUDECODE = prev;
+    if (prevOauth === undefined) delete process.env.CLAUDE_CODE_OAUTH_TOKEN;
+    else process.env.CLAUDE_CODE_OAUTH_TOKEN = prevOauth;
   }
 });
 

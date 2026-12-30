@@ -183,7 +183,22 @@ export function createBridge(config) {
   return { api, pollOnce, state };
 }
 
+function loadEnvFileIntoProcess(envFile) {
+  if (!envFile) return;
+  const raw = readFileSync(resolve(envFile), "utf8");
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    const k = trimmed.slice(0, eq).trim();
+    const v = trimmed.slice(eq + 1);
+    if (!(k in process.env)) process.env[k] = v;
+  }
+}
+
 async function main() {
+  if (process.env.BRIDGE_ENV_FILE) loadEnvFileIntoProcess(process.env.BRIDGE_ENV_FILE);
   const once = process.argv.includes("--once") || process.env.BRIDGE_ONCE === "1";
   const intervalMs = Math.max(500, Number(process.env.POLL_INTERVAL_MS ?? "2000") || 2000);
   const assistantId = process.env.ASSISTANT_ID || "reviewer";

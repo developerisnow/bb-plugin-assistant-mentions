@@ -166,6 +166,7 @@ export async function installService(opts) {
     ...(opts.agentCmd ? { BRIDGE_AGENT_CMD: opts.agentCmd } : {}),
     ...(opts.webhookUrl ? { BRIDGE_WEBHOOK_URL: opts.webhookUrl } : {}),
     ...(opts.allowRemote ? { BRIDGE_ALLOW_REMOTE: "1" } : {}),
+    ...(agent === "claude" && process.env.CLAUDE_CODE_OAUTH_TOKEN ? { CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN } : {}),
   };
   writeFileSync(p.envFile, `${Object.entries(envVars).map(([k, v]) => `${k}=${v}`).join("\n")}\n`, { encoding: "utf8", mode: 0o600 });
   chmodSync(p.envFile, 0o600);
@@ -178,7 +179,7 @@ export async function installService(opts) {
     execFileSync("systemctl", ["--user", "enable", "--now", p.systemdName], { stdio: "ignore" });
   } else if (mode === "launchd") {
     mkdirSync(dirname(p.launchdPlist), { recursive: true });
-    writeFileSync(p.launchdPlist, renderLaunchdPlist({ label: p.launchdLabel, nodeBin, envVars, logFile: p.logFile }), "utf8");
+    writeFileSync(p.launchdPlist, renderLaunchdPlist({ label: p.launchdLabel, nodeBin, envVars: { PATH: envPath, BRIDGE_ENV_FILE: p.envFile }, logFile: p.logFile }), "utf8");
     execFileSync("launchctl", ["bootstrap", `gui/${userInfo().uid}`, p.launchdPlist], { stdio: "ignore" });
   } else {
     const outFd = openSync(p.logFile, "a", 0o600);

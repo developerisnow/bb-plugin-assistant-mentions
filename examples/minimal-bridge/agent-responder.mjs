@@ -106,12 +106,18 @@ export function buildAssistantPrompt({ claim, thread, messages, assistantId }) {
   ].join("\n");
 }
 
+const STRIPPED_ENV_KEYS = new Set([
+  "CLAUDECODE",
+  "CLAUDE_CODE_ENTRYPOINT",
+  "CLAUDE_CODE_SSE_PORT",
+  "CLAUDE_CODE_SESSION_ID",
+  "BB_PLUGIN_TOKEN",
+]);
+
 function cleanChildEnv(envPath) {
   const env = { ...process.env, PATH: envPath };
-  for (const key of Object.keys(env)) {
-    if (key === "CLAUDECODE" || key.startsWith("CLAUDE_CODE_") || key === "BB_PLUGIN_TOKEN") {
-      delete env[key];
-    }
+  for (const key of STRIPPED_ENV_KEYS) {
+    delete env[key];
   }
   return env;
 }
