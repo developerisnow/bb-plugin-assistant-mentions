@@ -10,7 +10,7 @@ import {
   assertLocalhostUrl, buildAssistantPrompt, createCliAgentResponder, redactSecret,
 } from "./agent-responder.mjs";
 import { createBridge } from "./bridge.mjs";
-import { getServiceStatus, installService, stopService, uninstallService } from "./service.mjs";
+import { getServiceStatus, installService, startService, stopService, uninstallService } from "./service.mjs";
 
 function startMockServer(handler) {
   return new Promise((resolvePromise) => {
@@ -154,7 +154,7 @@ test("createCliAgentResponder invokes claude and codex with safe read-only args 
     let stdinData = "";
     child.stdin.on("data", (c) => { stdinData += c.toString("utf8"); });
     child.stdin.on("end", () => {
-      calls.push({ cmd, args, env: opts.env, stdinData });
+      calls.push({ cmd, args, env: opts.env, cwd: opts.cwd, stdinData });
       const outIdx = args.indexOf("-o");
       if (outIdx !== -1 && args[outIdx + 1]) writeFileSync(args[outIdx + 1], "Codex clean file reply", "utf8");
       else child.stdout.write("Claude clean stdout reply\n");
@@ -183,6 +183,8 @@ test("createCliAgentResponder invokes claude and codex with safe read-only args 
     assert.equal(r2, "Codex clean file reply");
     assert.equal(calls[1].args[0], "exec");
     assert.ok(calls[1].args.includes("read-only"));
+    assert.match(String(calls[1].cwd || ""), /bb-am-codex-/);
+    assert.notEqual(calls[1].cwd, process.cwd());
   } finally {
     if (prev === undefined) delete process.env.CLAUDECODE;
     else process.env.CLAUDECODE = prev;
@@ -217,9 +219,17 @@ test("service.mjs installs, checks status, stops, and uninstalls detached bridge
     assert.equal(st.logTail.some((l) => l.includes("[bridge] connected")), true);
     assert.equal(st.logTail.some((l) => l.includes(token)), false);
 
-    stopService({ assistant: "reviewer", configDir });
+    const stopped = stopService({ assistant: "reviewer", configDir });
+    assert.equal(stopped.autostartEnabled, false);
     await new Promise((r) => setTimeout(r, 200));
-    assert.equal(getServiceStatus({ assistant: "reviewer", configDir }).running, false);
+    const afterStop = getServiceStatus({ assistant: "reviewer", configDir });
+    assert.equal(afterStop.running, false);
+    assert.equal(afterStop.stopped, true);
+
+    const restarted = await startService({ assistant: "reviewer", configDir });
+    assert.equal(restarted.ok, true);
+    assert.equal(restarted.running, true);
+    assert.equal(restarted.stopped, false);
 
     uninstallService({ assistant: "reviewer", configDir });
     assert.equal(existsSync(join(configDir, "reviewer.token")), false);

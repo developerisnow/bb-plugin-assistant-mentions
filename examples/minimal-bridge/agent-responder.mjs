@@ -122,9 +122,9 @@ function cleanChildEnv(envPath) {
   return env;
 }
 
-function runSubprocess({ cmd, args, stdinText, timeoutMs, env, spawnImpl = spawn }) {
+function runSubprocess({ cmd, args, stdinText, timeoutMs, env, cwd, spawnImpl = spawn }) {
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawnImpl(cmd, args, { env, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawnImpl(cmd, args, { env, ...(cwd ? { cwd } : {}), stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -205,7 +205,7 @@ export function createCliAgentResponder(options) {
           outFile,
           "-",
         ];
-        const { stdout } = await runSubprocess({ cmd, args, stdinText: prompt, timeoutMs, env, spawnImpl });
+        const { stdout } = await runSubprocess({ cmd, args, stdinText: prompt, timeoutMs, env, cwd: tempDir, spawnImpl });
         const fromFile = existsSync(outFile) ? readFileSync(outFile, "utf8").trim() : "";
         const text = (fromFile || stdout.trim()).slice(0, MAX_OUTPUT_CHARS);
         if (!text) throw new Error("codex CLI returned an empty reply");

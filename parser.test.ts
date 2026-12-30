@@ -270,6 +270,7 @@ test("fitness: generic plugin files ship empty defaults with zero private IPs or
     "LICENSE",
     "examples/minimal-bridge/agent-responder.mjs",
     "examples/minimal-bridge/bridge.mjs",
+    "examples/minimal-bridge/service-helpers.mjs",
     "examples/minimal-bridge/service.mjs",
     "examples/minimal-bridge/README.md",
   ]) {

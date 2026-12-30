@@ -15,9 +15,10 @@
 **Что увидишь:** агент задаст один вопрос (кого звать — по умолчанию второй уже установленный локальный CLI `claude` или `codex`), сам настроит плагин, поднимет локальный мост как службу, позовёт ассистента в этом треде и покажет его первый ответ `[From: ...]`, а в конце даст команды остановки и удаления в одну строку.
 
 **Честно до установки:**
-- Каждый ответ внешнего ассистента запускает ход агента в треде (`bb.sdk.threads.send`) и тратит токены (и локальный `claude`/`codex` тоже тратит свои токены).
+- Каждый ответ внешнего ассистента запускает ход агента в треде (`bb.sdk.threads.send`) и тратит токены (и локальный `claude`/`codex` тоже тратит свои токены). При сбое CLI мост делает до 3 попыток с паузой и останавливается (причина видна в `service.mjs status`).
 - Встроенный мост работает только с локальным `localhost` (`127.0.0.1`) и не открывает портов наружу. Голосовой ассистент пока не входит (ему нужен доступ снаружи).
-- Токен плагина никогда не печатается в тред (сохраняется локально в файл `0600`).
+- Хранение секретов (`0600`): токен плагина никогда не печатается в тред (хранится в `~/.bb-assistant-mentions/<id>.token`). Если при установке моста для `claude` в окружении задан `CLAUDE_CODE_OAUTH_TOKEN`, он тоже копируется в `~/.bb-assistant-mentions/<id>.env` (`0600`, никогда не попадает в `launchd` plist или логи).
+- Доступ CLI к диску: `claude` запускается с `--tools ""` (инструменты отключены); `codex` запускается из пустой временной папки с `-s read-only` (запись запрещена, но режим `read-only` всё равно может читать файлы на диске, доступные вашему пользователю ОС).
 - Linux и macOS проверены; Windows — **не проверено**.
 
 ---
@@ -32,12 +33,13 @@
 Install the plugin with bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.6.0 --yes, open its assistant-mentions-setup skill (path is in bb plugin list --json), and walk me through to the first assistant reply in this thread.
 ```
 
-**What you will see:** your agent asks one question (who to summon — defaulting to your other locally installed CLI, `claude` or `codex`), configures the plugin, starts the localhost-only bridge as a background service (`systemd --user` on Linux / `launchd` on macOS), runs a live mention check right in the thread until `[From: ...]` lands, and prints 1-command stop/uninstall instructions.
+**What you will see:** your agent asks one question (who to summon — defaulting to your other locally installed CLI, `claude` or `codex`), configures the plugin without overwriting existing `publicUrl`/`mentionLabel`, starts the localhost-only bridge as a background service (`systemd --user` on Linux / `launchd` on macOS), runs a live mention check right in the thread until `[From: ...]` lands, and prints 1-command stop/start/uninstall instructions.
 
 **Before you install:**
-- Every reply starts or steers a thread turn (`bb.sdk.threads.send`) and spends model tokens (plus tokens for the summoned local CLI).
+- Every reply starts or steers a thread turn (`bb.sdk.threads.send`) and spends model tokens (plus tokens for the summoned local CLI). Failed claims back off and stop after 3 attempts (`BRIDGE_MAX_ATTEMPTS`) so a broken CLI cannot burn tokens in a loop; reasons show up in `service.mjs status`.
 - The built-in bridge talks only to `localhost` (`127.0.0.1`) with no inbound ports. Voice assistants are not included yet (they need external exposure).
-- The plugin token is never printed into the thread (stored locally with mode `0600`).
+- Stored secrets (`0600`): the plugin token is never printed into the thread (`~/.bb-assistant-mentions/<id>.token`). When installing a `claude` bridge while `CLAUDE_CODE_OAUTH_TOKEN` is set in your shell, `service.mjs` also stores it in `~/.bb-assistant-mentions/<id>.env` (`0600`, never in `launchd` plists or logs).
+- Local CLI disk access: `claude` runs with `--tools ""` (tools disabled). `codex` runs from an empty temporary directory with `-s read-only` (writes blocked, but `read-only` can still read host files accessible to your OS user).
 - Verified on Linux and macOS; Windows is **not verified**.
 
 ---
