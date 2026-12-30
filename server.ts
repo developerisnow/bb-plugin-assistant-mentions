@@ -1,77 +1,23 @@
 import { createHash, randomBytes } from "node:crypto";
-import { defineCli, cliCommand, experimental_BbHttpError, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { experimental_BbHttpError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { registerAssistantMentionsCli, toDto, type ClaimRow } from "./cli.ts";
 import {
   DEFAULT_ASSISTANTS, DEFAULT_ASSISTANTS_JSON, DEFAULT_MENTION_LABEL,
   buildSnippet, buildThreadPermalink, extractMentions, extractUserDispatchText,
   formatAssistantReply, parseAssistantsJson, resolveReplyHeader, type AssistantSpec,
 } from "./parser.ts";
+import {
+  PLUGIN_MIGRATIONS,
+  createPendingReplyReconciler,
+  findMatchingAssistantSeq,
+} from "./reconcile.ts";
 
-const PLUGIN_VERSION = "0.5.0";
+const PLUGIN_VERSION = "0.5.1";
 const THREAD_ID_RE = /^thr_[a-z0-9]+$/i;
 const CLAIM_ID_RE = /^clm_[a-z0-9_]+$/i;
 const MAX_MSG_CHARS = 8_000;
 const MAX_THREAD_BUDGET = 80_000;
-
-interface ClaimRow {
-  id: string;
-  dedupe_key: string;
-  recipient_id: string;
-  recipient_name: string;
-  matched_alias: string;
-  source_kind: string;
-  author_kind: string;
-  author_id: string | null;
-  project_id: string;
-  project_name: string;
-  thread_id: string;
-  thread_title: string;
-  permalink: string;
-  snippet: string;
-  created_at: string;
-  replied_at?: string | null;
-  reply_seq?: number | null;
-}
-
-interface ClaimDto {
-  id: string;
-  recipientId: string;
-  recipientName: string;
-  matchedAlias: string;
-  sourceKind: string;
-  authorKind: string;
-  authorId: string | null;
-  projectId: string;
-  projectName: string;
-  threadId: string;
-  threadTitle: string;
-  permalink: string;
-  snippet: string;
-  createdAt: string;
-  repliedAt: string | null;
-  replySeq: number | null;
-}
-
-function toDto(row: ClaimRow): ClaimDto {
-  return {
-    id: row.id,
-    recipientId: row.recipient_id,
-    recipientName: row.recipient_name,
-    matchedAlias: row.matched_alias,
-    sourceKind: row.source_kind,
-    authorKind: row.author_kind,
-    authorId: row.author_id,
-    projectId: row.project_id,
-    projectName: row.project_name,
-    threadId: row.thread_id,
-    threadTitle: row.thread_title,
-    permalink: row.permalink,
-    snippet: row.snippet,
-    createdAt: row.created_at,
-    repliedAt: row.replied_at ?? null,
-    replySeq: row.reply_seq ?? null,
-  };
-}
 
 interface ThreadConversationItem {
   seq: number;
@@ -132,29 +78,8 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   const db = bb.storage.database();
-  bb.storage.migrate(db, [
-    `CREATE TABLE IF NOT EXISTS claims (
-      id TEXT PRIMARY KEY,
-      dedupe_key TEXT NOT NULL UNIQUE,
-      recipient_id TEXT NOT NULL,
-      recipient_name TEXT NOT NULL,
-      matched_alias TEXT NOT NULL,
-      source_kind TEXT NOT NULL,
-      author_kind TEXT NOT NULL,
-      author_id TEXT,
-      project_id TEXT NOT NULL,
-      project_name TEXT NOT NULL,
-      thread_id TEXT NOT NULL,
-      thread_title TEXT NOT NULL,
-      permalink TEXT NOT NULL,
-      snippet TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    )`,
-    `CREATE INDEX IF NOT EXISTS idx_claims_created_at ON claims(created_at, id)`,
-    `CREATE INDEX IF NOT EXISTS idx_claims_recipient_created ON claims(recipient_id, created_at, id)`,
-    `ALTER TABLE claims ADD COLUMN replied_at TEXT`,
-    `ALTER TABLE claims ADD COLUMN reply_seq INTEGER`,
-  ]);
+  bb.storage.migrate(db, [...PLUGIN_MIGRATIONS]);
+  const reconciler = createPendingReplyReconciler(bb, db);
 
   let currentPublicUrl = bb.server.experimental_appUrl ?? "";
   let currentMentionLabel = DEFAULT_MENTION_LABEL;
@@ -203,6 +128,13 @@ export default async function plugin(bb: BbPluginApi) {
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
+  const recentDispatchClaimStmt = db.prepare(`
+    SELECT 1 FROM claims
+    WHERE thread_id = ? AND recipient_id = ? AND source_kind = 'message.dispatch'
+      AND snippet = ? AND created_at >= ? AND created_at <= ?
+    LIMIT 1
+  `);
+
   function recordClaims(params: {
     text: string;
     blocks?: readonly unknown[];
@@ -215,6 +147,7 @@ export default async function plugin(bb: BbPluginApi) {
     threadId: string;
     threadTitle: string;
     messageSeq?: number | null;
+    queuedCreatedAtMs?: number | null;
   }): number {
     const matches = extractMentions({ text: params.text, blocks: params.blocks }, currentAssistants);
     if (matches.length === 0) return 0;
@@ -223,9 +156,25 @@ export default async function plugin(bb: BbPluginApi) {
     const permalink = buildThreadPermalink(currentPublicUrl, params.projectId, params.threadId, params.messageSeq);
     const snippet = buildSnippet(params.text);
     const cleanTitle = (params.threadTitle || params.threadId).trim();
+    const queuedWindowStart =
+      typeof params.queuedCreatedAtMs === "number" && Number.isFinite(params.queuedCreatedAtMs)
+        ? new Date(params.queuedCreatedAtMs - 15_000).toISOString()
+        : null;
+    const queuedWindowEnd =
+      typeof params.queuedCreatedAtMs === "number" && Number.isFinite(params.queuedCreatedAtMs)
+        ? new Date(params.queuedCreatedAtMs + 5_000).toISOString()
+        : null;
     let inserted = 0;
 
     for (const match of matches) {
+      if (
+        params.sourceKind === "message.dispatch" &&
+        queuedWindowStart !== null &&
+        queuedWindowEnd !== null &&
+        recentDispatchClaimStmt.get(params.threadId, match.assistant.id, snippet, queuedWindowStart, queuedWindowEnd)
+      ) {
+        continue;
+      }
       const dedupeKey = `${params.dedupePrefix}:${match.assistant.id}`;
       const id = makeClaimId();
       const info = insertStmt.run(
@@ -293,21 +242,11 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  // Resolve latest assistant message sequence (fail-open) so thread.idle permalinks anchor to #msg=<seq>.
-  async function resolveLatestAssistantSeq(threadId: string): Promise<number | null> {
+  // Match lastAssistantText to a conversation row (fail-open) so thread.idle permalinks anchor to #msg=<seq>.
+  async function resolveAssistantMessageSeq(threadId: string, lastAssistantText: string): Promise<number | null> {
     try {
-      const tl = await bb.sdk.threads.timeline({ threadId, segmentLimit: "4" });
-      let latest: number | null = null;
-      for (const row of tl.rows) {
-        if (!row || typeof row !== "object") continue;
-        const r = row as Record<string, unknown>;
-        if (r.kind !== "conversation" || typeof r.messageSeq !== "number") continue;
-        const role = typeof r.role === "string" ? r.role.toLowerCase() : "";
-        if (role === "assistant" || role === "agent") {
-          if (latest === null || r.messageSeq > latest) latest = r.messageSeq;
-        }
-      }
-      return latest;
+      const tl = await bb.sdk.threads.timeline({ threadId, segmentLimit: "10" });
+      return findMatchingAssistantSeq(tl.rows, lastAssistantText);
     } catch {
       return null;
     }
@@ -316,11 +255,14 @@ export default async function plugin(bb: BbPluginApi) {
   // 2. Capture coding-agent replies when a turn completes (thread.idle)
   bb.events.on("thread.idle", async ({ thread, lastAssistantText }) => {
     try {
+      if (thread.deletedAt === null) {
+        await reconciler.reconcileThread(thread.id, { dropIfMissing: false });
+      }
       if (!lastAssistantText || !lastAssistantText.trim()) return;
       if (thread.deletedAt !== null || thread.visibility === "hidden") return;
       const [projectName, messageSeq] = await Promise.all([
         resolveProjectName(thread.projectId),
-        resolveLatestAssistantSeq(thread.id),
+        resolveAssistantMessageSeq(thread.id, lastAssistantText),
       ]);
       const threadTitle = thread.title || thread.titleFallback || thread.id;
       const dedupePrefix = `idle:${thread.id}:${thread.updatedAt}:${shortHash(lastAssistantText)}`;
@@ -341,6 +283,45 @@ export default async function plugin(bb: BbPluginApi) {
     }
   });
 
+  // 2b. Reconcile queued replies only after dispatch/cancellation/thread lifecycle events
+  bb.events.on("message.dispatched", async ({ entry }) => {
+    try {
+      await reconciler.onMessageDispatched(entry.id);
+    } catch (err) {
+      bb.log.error(`message.dispatched handler error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  bb.events.on("message.cancelled", ({ entry }) => {
+    try {
+      reconciler.onMessageCancelled(entry.id, entry.threadId);
+    } catch (err) {
+      bb.log.error(`message.cancelled handler error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  bb.events.on("thread.deleted", ({ thread }) => {
+    try {
+      reconciler.onThreadDeleted(thread.id);
+    } catch (err) {
+      bb.log.error(`thread.deleted handler error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  bb.events.on("thread.archived", async ({ thread }) => {
+    try {
+      await reconciler.reconcileThread(thread.id, { dropIfMissing: true });
+    } catch (err) {
+      bb.log.error(`thread.archived handler error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  });
+
+  bb.background.service("pending-reply-reconciler", {
+    async start(signal) {
+      await reconciler.reconcileAll(signal);
+    },
+  });
+
   // 3. Capture user/agent dispatched messages (fail-open: ALWAYS returns proceed)
   bb.experimental_hooks.on("message.dispatch", (ctx) => {
     try {
@@ -353,7 +334,8 @@ export default async function plugin(bb: BbPluginApi) {
             projectNameCache.set(ctx.thread.projectId, { name: ctx.project.name, at: Date.now() });
           }
           const threadTitle = ctx.thread.title || ctx.thread.titleFallback || ctx.thread.id;
-          const queuedId = ctx.queuedMessages?.[0]?.id;
+          const queuedFirst = ctx.queuedMessages?.[0];
+          const queuedId = queuedFirst?.id;
           const bucket = Math.floor(Date.now() / 5_000);
           const dedupePrefix = queuedId
             ? `dispatch:q:${queuedId}`
@@ -369,6 +351,7 @@ export default async function plugin(bb: BbPluginApi) {
             projectName,
             threadId: ctx.thread.id,
             threadTitle,
+            queuedCreatedAtMs: queuedFirst?.createdAt ?? null,
           });
         }
       }
@@ -669,6 +652,18 @@ export default async function plugin(bb: BbPluginApi) {
         return c.json({ ok: false, error: err instanceof Error ? err.message : "invalid reply text" }, 400);
       }
 
+      if (claimId) {
+        const claimRow = db
+          .prepare("SELECT id, thread_id, recipient_id FROM claims WHERE id = ?")
+          .get(claimId) as { id: string; thread_id: string; recipient_id: string } | undefined;
+        if (!claimRow) {
+          return c.json({ ok: false, error: "claim_not_found" }, 404);
+        }
+        if (claimRow.thread_id !== threadId || claimRow.recipient_id !== assistantSpec.id) {
+          return c.json({ ok: false, error: "claimId does not match threadId and assistant" }, 400);
+        }
+      }
+
       let thread;
       try {
         thread = await bb.sdk.threads.get({ threadId });
@@ -682,6 +677,16 @@ export default async function plugin(bb: BbPluginApi) {
         return c.json({ ok: false, error: "thread_not_found" }, 404);
       }
 
+      const targetClaimIds: string[] = claimId
+        ? [claimId]
+        : (
+            db
+              .prepare("SELECT id FROM claims WHERE thread_id = ? AND recipient_id = ? AND replied_at IS NULL")
+              .all(threadId, assistantSpec.id) as Array<{ id: string }>
+          ).map((r) => r.id);
+
+      const minSeqBeforeSend = await reconciler.getCurrentMaxSeq(threadId);
+
       const sent = await bb.sdk.threads.send({
         threadId,
         input: [{ type: "text", text: formattedText, mentions: [] }],
@@ -692,17 +697,36 @@ export default async function plugin(bb: BbPluginApi) {
       const nowIso = new Date().toISOString();
       const messageSequence = sent.delivery === "sent" ? sent.messageSequence : null;
       const queuedMessageId = sent.delivery === "queued" ? sent.queuedMessage.id : null;
+      let markedClaims = 0;
+      let pendingClaims = 0;
 
-      const info = claimId
-        ? db
-            .prepare("UPDATE claims SET replied_at = ?, reply_seq = ? WHERE id = ? AND thread_id = ? AND recipient_id = ?")
-            .run(nowIso, messageSequence, claimId, threadId, assistantSpec.id)
-        : db
-            .prepare("UPDATE claims SET replied_at = ?, reply_seq = ? WHERE thread_id = ? AND recipient_id = ? AND replied_at IS NULL")
-            .run(nowIso, messageSequence, threadId, assistantSpec.id);
+      if (sent.delivery === "sent") {
+        if (typeof messageSequence === "number" && Number.isSafeInteger(messageSequence)) {
+          markedClaims = reconciler.markClaimsDelivered({
+            threadId,
+            assistantId: assistantSpec.id,
+            claimIds: targetClaimIds,
+            explicitClaim: Boolean(claimId),
+            repliedAt: nowIso,
+            replySeq: messageSequence,
+          });
+        }
+      } else if (queuedMessageId && targetClaimIds.length > 0) {
+        reconciler.trackQueuedReply({
+          queuedMessageId,
+          threadId,
+          assistantId: assistantSpec.id,
+          claimIds: targetClaimIds,
+          explicitClaim: Boolean(claimId),
+          formattedText,
+          minSeq: minSeqBeforeSend,
+          queuedAt: nowIso,
+        });
+        pendingClaims = targetClaimIds.length;
+      }
 
       bb.log.info(
-        `reply sent thread=${threadId} assistant=${assistantSpec.id} delivery=${sent.delivery} seq=${messageSequence ?? "queued"} markedClaims=${info.changes}`,
+        `reply ${sent.delivery} thread=${threadId} assistant=${assistantSpec.id} seq=${messageSequence ?? "queued"} markedClaims=${markedClaims} pendingClaims=${pendingClaims}`,
       );
 
       return c.json({
@@ -715,91 +739,15 @@ export default async function plugin(bb: BbPluginApi) {
         delivery: sent.delivery,
         messageSequence,
         queuedMessageId,
-        markedClaims: info.changes,
+        markedClaims,
+        pendingClaims,
       });
     },
     { auth: "token" },
   );
 
   // 5. CLI subcommands for operators and coding agents
-  bb.cli.register(
-    defineCli({
-      name: "assistant-mentions",
-      summary: "Inspect external assistant mentions and registry",
-      commands: {
-        assistants: cliCommand({
-          summary: "List configured assistants and their @aliases",
-          options: {
-            json: { type: "boolean", description: "Emit machine-readable JSON" },
-          },
-          run(input) {
-            if (input.options.json) {
-              return { exitCode: 0, stdout: JSON.stringify({ ok: true, assistants: currentAssistants }, null, 2) };
-            }
-            if (currentAssistants.length === 0) {
-              return { exitCode: 0, stdout: "No external assistants configured. Set plugin setting 'assistants' via bb plugin config." };
-            }
-            const lines = currentAssistants.map(
-              (a) => `${a.id.padEnd(10)} ${a.name} (${a.aliases.map((x) => `@${x}`).join(", ")})`,
-            );
-            return { exitCode: 0, stdout: lines.join("\n") };
-          },
-        }),
-        list: cliCommand({
-          summary: "List recent assistant mention claims",
-          options: {
-            recipient: { type: "string", description: "Filter by assistant id (e.g. reviewer, ops-bot)" },
-            limit: { type: "integer", min: 1, max: 100, default: 20, description: "Max rows to return (1..100)" },
-            json: { type: "boolean", description: "Emit machine-readable JSON" },
-          },
-          run(input) {
-            const limit = Math.min(100, Math.max(1, Math.trunc(Number(input.options.limit ?? 20))));
-            const recipient = typeof input.options.recipient === "string" ? input.options.recipient.trim().toLowerCase() : "";
-            const rows = (
-              recipient
-                ? db
-                    .prepare("SELECT * FROM claims WHERE recipient_id = ? ORDER BY created_at DESC, id DESC LIMIT ?")
-                    .all(recipient, limit)
-                : db.prepare("SELECT * FROM claims ORDER BY created_at DESC, id DESC LIMIT ?").all(limit)
-            ) as ClaimRow[];
-            const claims = rows.map(toDto);
-            if (input.options.json) {
-              return { exitCode: 0, stdout: JSON.stringify({ ok: true, claims }, null, 2) };
-            }
-            if (claims.length === 0) return { exitCode: 0, stdout: "No claims recorded." };
-            const lines = claims.map(
-              (r) => `${r.createdAt} ${r.id} @${r.recipientId} (${r.sourceKind}) ${r.projectName} › ${r.threadTitle} ${r.permalink}`,
-            );
-            return { exitCode: 0, stdout: lines.join("\n") };
-          },
-        }),
-        check: cliCommand({
-          summary: "Dry-run the mention parser against a sample text",
-          positionals: [{ name: "text", description: "Text to inspect for @assistant mentions", required: true }],
-          options: {
-            json: { type: "boolean", description: "Emit machine-readable JSON" },
-          },
-          run(input) {
-            const matches = extractMentions({ text: input.positionals.text }, currentAssistants).map((m) => ({
-              id: m.assistant.id,
-              name: m.assistant.name,
-              matchedAlias: m.matchedAlias,
-              via: m.via,
-            }));
-            if (input.options.json) {
-              return { exitCode: 0, stdout: JSON.stringify({ ok: true, matches }, null, 2) };
-            }
-            return {
-              exitCode: 0,
-              stdout: matches.length
-                ? matches.map((m) => `${m.id} (${m.matchedAlias})`).join("\n")
-                : "No assistant mentions matched.",
-            };
-          },
-        }),
-      },
-    }),
-  );
+  registerAssistantMentionsCli(bb, db, () => currentAssistants);
 
   bb.log.info(
     `assistant-mentions ${PLUGIN_VERSION} loaded (publicUrl=${currentPublicUrl || "<relative>"}, assistants=${currentAssistants.map((a) => a.id).join(",")})`,

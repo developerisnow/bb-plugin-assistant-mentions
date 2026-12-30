@@ -135,7 +135,7 @@ All routes live under `/api/v1/plugins/assistant-mentions/http/*` and require he
 | `GET /claims` | `?since=<ISO>&recipient=<id>&limit=1..100` | Ordered durable claims (`repliedAt`, `replySeq`, `permalink`, `snippet`). |
 | `GET /claim` | `?id=<clm_...>` | Fetch a single claim by ID. |
 | `GET /thread` | `?id=<thr_...>&since=<seq\|ISO>&msg=<seq>&limit=1..50` | Read conversation timeline within an `80 KB` character budget, plus latest claims for the thread. |
-| `POST /reply` | `{ threadId, assistant, text, claimId?, mode? }` | Send a reply prefixed with the assistant's `replyHeader` (default `[from:<assistant>]`) via `bb.sdk.threads.send`, mark matching open claim(s) with `repliedAt` & `replySeq`, and dispatch the message to the thread's coding agent. |
+| `POST /reply` | `{ threadId, assistant, text, claimId?, mode? }` | Validate `claimId` against `threadId` & `assistant` (when provided), send a reply prefixed with the assistant's `replyHeader` (default `[from:<assistant>]`) via `bb.sdk.threads.send`, and mark matching claim(s) with `repliedAt` & `replySeq` only once confirmed in the thread timeline. |
 
 ### Reply behavior, model turns, and `mode`
 
@@ -143,7 +143,7 @@ All routes live under `/api/v1/plugins/assistant-mentions/http/*` and require he
 
 - **Cost / side effect:** On a real model provider, every `POST /reply` either starts a new coding-agent turn (when the thread is idle) or steers/queues into the active turn, so the thread's coding agent reads the external assistant's answer and responds (consuming model tokens). Anti-loop headers stop the *external assistant* from re-triggering itself, not the thread's coding agent. If you only want read-only notifications without waking the thread agent, poll `GET /claims` + `GET /thread` and skip `POST /reply`.
 - **`mode` values:**
-  - `"queue-if-active"` *(default)* — if the thread is idle, sends immediately and starts a turn (`delivery: "sent"`); if a turn is currently running, queues the reply (`delivery: "queued"`, `queuedMessageId`) until the active turn finishes, then dispatches it as the next turn.
+  - `"queue-if-active"` *(default)* — if the thread is idle, sends immediately and starts a turn (`delivery: "sent"`, `repliedAt` & `replySeq` recorded immediately); if a turn is currently running, queues the reply (`delivery: "queued"`, `queuedMessageId`, `markedClaims: 0`, `pendingClaims`) and leaves `repliedAt` / `replySeq` unset until `message.dispatched` (or startup reconciliation after reload/restart) confirms the reply in the thread timeline. If the queued reply is cancelled or lost before dispatch, the claim stays unreplied.
   - `"steer-if-active"` — if a turn is currently running, injects the reply into that running turn (`steer`) instead of waiting; if the thread is idle or errored, starts a new turn.
   - `"auto"` — steers/joins the running turn when active (using provider-auto steer semantics) or starts a new turn when idle.
 

@@ -17,6 +17,12 @@
   },
   "include": [
     "server.ts",
-    "parser.ts"
+    "cli.ts",
+    "parser.ts",
+    "reply-header.ts",
+    "reconcile.ts",
+    "parser.test.ts",
+    "reply-header.test.ts",
+    "server.test.ts"
   ]
 }

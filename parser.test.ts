@@ -254,9 +254,12 @@ test("fitness: generic plugin files ship empty defaults with zero private IPs or
   assert.deepEqual(DEFAULT_ASSISTANTS, []);
   for (const rel of [
     "package.json",
+    "cli.ts",
     "parser.ts",
     "reply-header.ts",
+    "reconcile.ts",
     "server.ts",
+    "server.test.ts",
     "skills/assistant-mentions/SKILL.md",
     "PLUGIN_OVERVIEW.md",
     "README.md",

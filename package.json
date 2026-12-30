@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-assistant-mentions",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "license": "MIT",
   "type": "module",
   "description": "Mention external AI assistants in GetBB threads with @ autocomplete, durable SQLite claims, and loop-safe HTTP replies.",
@@ -15,8 +15,10 @@
   "files": [
     "dist",
     "server.ts",
+    "cli.ts",
     "parser.ts",
     "reply-header.ts",
+    "reconcile.ts",
     "skills",
     "screenshots",
     "PLUGIN_OVERVIEW.md",
@@ -61,7 +63,7 @@
     ]
   },
   "scripts": {
-    "test": "node --experimental-strip-types --test parser.test.ts reply-header.test.ts examples/minimal-bridge/bridge.test.mjs",
+    "test": "node --experimental-strip-types --test parser.test.ts reply-header.test.ts server.test.ts examples/minimal-bridge/bridge.test.mjs",
     "typecheck": "tsc --noEmit",
     "bridge:demo": "node examples/minimal-bridge/bridge.mjs"
   },
@@ -73,6 +75,7 @@
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.0.0",
     "better-sqlite3": "^12.0.0",
+    "cron-parser": "^5.12.1",
     "hono": "^4.11.9",
     "typescript": "^5.7.0"
   }
