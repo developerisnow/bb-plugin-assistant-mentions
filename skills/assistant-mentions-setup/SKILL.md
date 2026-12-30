@@ -7,9 +7,9 @@ description: Guided setup for bb-plugin-assistant-mentions — asks one question
 
 Follow this runbook when the user asks you to set up `bb-plugin-assistant-mentions` and bring them to the first assistant reply in this thread.
 
-## 0. Honest Disclosures (State Before Installing/Configuring)
+## 0. Honest Disclosures (Always Include in Your First Reply)
 
-Tell the user these four facts clearly and briefly before making changes:
+Include these four facts concisely in your **first reply** together with the single question below (do not skip them):
 
 1. **Token cost:** Every reply from an external assistant calls `bb.sdk.threads.send`, which starts (or steers) a coding-agent turn in this thread and spends tokens. Using a local `claude` or `codex` CLI as the summoned assistant also consumes its own tokens/quota.
 2. **Localhost only:** The built-in bridge talks only to local GetBB (`127.0.0.1` / `localhost`) and opens no external ports. Voice assistants are not included yet (they require external exposure).
@@ -40,7 +40,7 @@ This reports:
 
 Pick the smart default: **the other local CLI agent already installed** (for example, if this thread runs on Codex and `claude` is installed → default **Claude** (`@Claude`); if this thread runs on Claude Code and `codex` is installed → default **Codex** (`@Codex`); if only one CLI is installed → default that CLI; if neither is installed → offer `demo` dry-run responder or a custom `BRIDGE_WEBHOOK_URL`).
 
-Ask the user **one single question**:
+Ask the user **one single plain-text question in your reply** (do not block on interactive question modals):
 
 > Кого звать по `@`? По умолчанию подключу локальный **<Claude / Codex>** (уже установлен). Можно ответить «да», выбрать другой (`claude` / `codex` / `demo`) или дать URL своего вебхука.
 
