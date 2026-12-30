@@ -3,7 +3,7 @@
 // for the bb-plugin-assistant-mentions bridge. Never prints plugin tokens to stdout/stderr.
 
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, platform, userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -287,7 +287,12 @@ async function main() {
   console.log(JSON.stringify(await handlers[opts.command](), null, 2));
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false;
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return resolve(process.argv[1]) === fileURLToPath(import.meta.url); }
+})();
+if (isDirectRun) {
   main().catch((err) => {
     console.error(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }));
     process.exitCode = 1;

@@ -2,7 +2,7 @@
 // Minimal zero-dependency external assistant bridge for bb-plugin-assistant-mentions.
 // Polls GET /claims -> reads GET /thread -> generates a reply -> posts POST /reply.
 
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -244,7 +244,12 @@ async function main() {
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false;
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return resolve(process.argv[1]) === fileURLToPath(import.meta.url); }
+})();
+if (isDirectRun) {
   main().catch((err) => {
     console.error(`[bridge] fatal: ${err instanceof Error ? err.message : String(err)}`);
     process.exitCode = 1;
