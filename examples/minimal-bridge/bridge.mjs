@@ -5,6 +5,11 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  assertLocalhostUrl,
+  createCliAgentResponder,
+  redactSecret,
+} from "./agent-responder.mjs";
 
 const API_PREFIX = "/api/v1/plugins/assistant-mentions/http";
 const MAX_STORED_CLAIM_IDS = 500;
@@ -31,6 +36,14 @@ export function saveState(stateFile, state) {
   const tmp = `${stateFile}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(trimmed, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   renameSync(tmp, stateFile);
+}
+
+export function loadPluginToken(config) {
+  if (typeof config.token === "string" && config.token.trim()) return config.token.trim();
+  if (config.tokenFile) {
+    return readFileSync(resolve(config.tokenFile), "utf8").trim();
+  }
+  return "";
 }
 
 export async function defaultResponder({ claim, thread, messages }) {
@@ -66,17 +79,38 @@ export function createWebhookResponder(webhookUrl, fetchImpl = fetch) {
   };
 }
 
+function buildResponder(config, assistantId, fetchImpl) {
+  if (config.respond) return config.respond;
+  if (config.webhookUrl) return createWebhookResponder(config.webhookUrl, fetchImpl);
+  const agent = String(config.agent ?? "").trim().toLowerCase();
+  if (agent && agent !== "demo") {
+    return createCliAgentResponder({
+      agent,
+      assistantId,
+      binPath: config.agentBin,
+      command: config.agentCmd,
+      timeoutMs: config.agentTimeoutMs,
+      spawnImpl: config.spawnImpl,
+    });
+  }
+  return defaultResponder;
+}
+
 export function createBridge(config) {
-  const baseUrl = String(config.bbUrl ?? "http://127.0.0.1:38886").replace(/\/+$/, "");
-  const token = String(config.token ?? "").trim();
-  if (!token) throw new Error("BB_PLUGIN_TOKEN is required (run: bb plugin token assistant-mentions)");
+  const baseUrl = assertLocalhostUrl(
+    config.bbUrl ?? "http://127.0.0.1:38886",
+    Boolean(config.allowRemote),
+  );
+  const token = loadPluginToken(config);
+  if (!token) {
+    throw new Error("BB_PLUGIN_TOKEN or BB_PLUGIN_TOKEN_FILE is required (run: bb plugin token assistant-mentions)");
+  }
   const assistantId = String(config.assistantId ?? "reviewer").trim().toLowerCase();
   const stateFile = config.stateFile ? resolve(config.stateFile) : null;
   const fetchImpl = config.fetchImpl ?? fetch;
-  const log = config.log ?? ((line) => console.log(line));
-  const respond =
-    config.respond ??
-    (config.webhookUrl ? createWebhookResponder(config.webhookUrl, fetchImpl) : defaultResponder);
+  const rawLog = config.log ?? ((line) => console.log(line));
+  const log = (line) => rawLog(redactSecret(line, token));
+  const respond = buildResponder(config, assistantId, fetchImpl);
 
   const state = loadState(stateFile);
   const handled = new Set(state.handledIds);
@@ -97,7 +131,7 @@ export function createBridge(config) {
       payload = null;
     }
     if (!res.ok || !payload?.ok) {
-      const detail = payload?.error || `HTTP ${res.status}`;
+      const detail = redactSecret(payload?.error || `HTTP ${res.status}`, token);
       throw new Error(`Plugin API ${options.method || "GET"} ${path} failed: ${detail}`);
     }
     return payload;
@@ -117,9 +151,10 @@ export function createBridge(config) {
       if (claim.repliedAt || handled.has(claim.id)) continue;
 
       const threadRes = await api(`/thread?id=${encodeURIComponent(claim.threadId)}&limit=10`);
-      const replyText = String(
+      const rawReply = String(
         await respond({ claim, thread: threadRes.thread, messages: threadRes.messages ?? [] }),
       ).trim();
+      const replyText = redactSecret(rawReply, token);
       if (!replyText) continue;
 
       const replyRes = await api("/reply", {
@@ -151,17 +186,25 @@ export function createBridge(config) {
 async function main() {
   const once = process.argv.includes("--once") || process.env.BRIDGE_ONCE === "1";
   const intervalMs = Math.max(500, Number(process.env.POLL_INTERVAL_MS ?? "2000") || 2000);
+  const assistantId = process.env.ASSISTANT_ID || "reviewer";
+  const agent = process.env.BRIDGE_AGENT || "demo";
   const bridge = createBridge({
     bbUrl: process.env.BB_URL || "http://127.0.0.1:38886",
     token: process.env.BB_PLUGIN_TOKEN || "",
-    assistantId: process.env.ASSISTANT_ID || "reviewer",
+    tokenFile: process.env.BB_PLUGIN_TOKEN_FILE || "",
+    assistantId,
+    agent,
+    agentBin: process.env.BRIDGE_AGENT_BIN || "",
+    agentCmd: process.env.BRIDGE_AGENT_CMD || "",
+    agentTimeoutMs: process.env.BRIDGE_AGENT_TIMEOUT_MS,
+    allowRemote: process.env.BRIDGE_ALLOW_REMOTE === "1",
     stateFile: process.env.STATE_FILE ?? ".bridge-state.json",
     webhookUrl: process.env.BRIDGE_WEBHOOK_URL || "",
   });
 
   const health = await bridge.api("/health");
   console.log(
-    `[bridge] connected plugin=${health.pluginId}@${health.version} assistant=${process.env.ASSISTANT_ID || "reviewer"} claims=${health.claimsCount}`,
+    `[bridge] connected plugin=${health.pluginId}@${health.version} assistant=${assistantId} agent=${agent} claims=${health.claimsCount}`,
   );
 
   if (once) {

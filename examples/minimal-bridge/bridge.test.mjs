@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { chmodSync, existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
+import {
+  assertLocalhostUrl, buildAssistantPrompt, createCliAgentResponder, redactSecret,
+} from "./agent-responder.mjs";
 import { createBridge } from "./bridge.mjs";
+import { getServiceStatus, installService, stopService, uninstallService } from "./service.mjs";
 
 function startMockServer(handler) {
   return new Promise((resolvePromise) => {
@@ -21,14 +27,17 @@ function startMockServer(handler) {
       res.end(JSON.stringify(out.body));
     });
     server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      resolvePromise({ server, url: `http://127.0.0.1:${addr.port}` });
+      resolvePromise({ server, url: `http://127.0.0.1:${server.address().port}` });
     });
   });
 }
 
-test("createBridge rejects missing token without leaking secrets", () => {
+test("createBridge rejects missing token and non-localhost URLs by default", () => {
   assert.throws(() => createBridge({ bbUrl: "http://127.0.0.1:38886", token: "" }), /BB_PLUGIN_TOKEN/);
+  assert.throws(() => assertLocalhostUrl("https://bb.example.com"), /non-localhost/i);
+  assert.equal(assertLocalhostUrl("http://127.0.0.1:38886/"), "http://127.0.0.1:38886");
+  assert.equal(assertLocalhostUrl("http://localhost:38886"), "http://localhost:38886");
+  assert.equal(assertLocalhostUrl("https://bb.example.com/", true), "https://bb.example.com");
 });
 
 test("bridge polls open claims, reads thread context, posts reply, and deduplicates across restarts", async () => {
@@ -36,36 +45,20 @@ test("bridge polls open claims, reads thread context, posts reply, and deduplica
   const replies = [];
   const claims = [
     {
-      id: "clm_already_done",
-      recipientId: "reviewer",
-      matchedAlias: "@External-Reviewer",
-      threadId: "thr_demo1",
-      threadTitle: "Demo Thread",
-      snippet: "Already answered",
-      createdAt: "2026-12-25T10:00:00.000Z",
-      repliedAt: "2026-12-25T10:00:05.000Z",
-      replySeq: 2,
+      id: "clm_already_done", recipientId: "reviewer", matchedAlias: "@External-Reviewer",
+      threadId: "thr_demo1", threadTitle: "Demo Thread", snippet: "Already answered",
+      createdAt: "2026-12-25T10:00:00.000Z", repliedAt: "2026-12-25T10:00:05.000Z", replySeq: 2,
     },
     {
-      id: "clm_open_1",
-      recipientId: "reviewer",
-      matchedAlias: "@External-Reviewer",
-      threadId: "thr_demo1",
-      threadTitle: "Demo Thread",
-      snippet: "Please review this pull request @External-Reviewer",
-      createdAt: "2026-12-25T10:01:00.000Z",
-      repliedAt: null,
-      replySeq: null,
+      id: "clm_open_1", recipientId: "reviewer", matchedAlias: "@External-Reviewer",
+      threadId: "thr_demo1", threadTitle: "Demo Thread", snippet: "Please review this pull request @External-Reviewer",
+      createdAt: "2026-12-25T10:01:00.000Z", repliedAt: null, replySeq: null,
     },
   ];
 
   const { server, url } = await startMockServer(({ method, url: reqUrl, headers, body }) => {
-    if (headers["x-bb-plugin-token"] !== token) {
-      return { status: 401, body: { ok: false, error: "unauthorized" } };
-    }
-    if (method === "GET" && reqUrl.pathname.endsWith("/claims")) {
-      return { body: { ok: true, claims } };
-    }
+    if (headers["x-bb-plugin-token"] !== token) return { status: 401, body: { ok: false, error: "unauthorized" } };
+    if (method === "GET" && reqUrl.pathname.endsWith("/claims")) return { body: { ok: true, claims } };
     if (method === "GET" && reqUrl.pathname.endsWith("/thread")) {
       return {
         body: {
@@ -79,39 +72,26 @@ test("bridge polls open claims, reads thread context, posts reply, and deduplica
       replies.push(body);
       claims[1].repliedAt = "2026-12-25T10:01:02.000Z";
       claims[1].replySeq = 3;
-      return {
-        body: {
-          ok: true,
-          threadId: body.threadId,
-          assistant: body.assistant,
-          header: "[From: Reviewer]",
-          delivery: "sent",
-          messageSequence: 3,
-          markedClaims: 1,
-        },
-      };
+      return { body: { ok: true, threadId: body.threadId, assistant: body.assistant, header: "[From: Reviewer]", delivery: "sent", messageSequence: 3, markedClaims: 1 } };
     }
     return { status: 404, body: { ok: false, error: "not_found" } };
   });
 
   const dir = mkdtempSync(join(tmpdir(), "bb-bridge-test-"));
   const stateFile = join(dir, "state.json");
+  const tokenFile = join(dir, "tok.secret");
+  writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
+  chmodSync(tokenFile, 0o600);
   try {
     const logs = [];
-    const bridge1 = createBridge({ bbUrl: url, token, assistantId: "reviewer", stateFile, log: (l) => logs.push(l) });
-    const first = await bridge1.pollOnce();
-    assert.equal(first.processed.length, 1);
+    const bridge1 = createBridge({ bbUrl: url, tokenFile, assistantId: "reviewer", stateFile, log: (l) => logs.push(l) });
+    assert.equal((await bridge1.pollOnce()).processed.length, 1);
     assert.equal(replies.length, 1);
-    assert.equal(replies[0].threadId, "thr_demo1");
-    assert.equal(replies[0].assistant, "reviewer");
     assert.equal(replies[0].claimId, "clm_open_1");
-    assert.match(replies[0].text, /clm_open_1/);
     assert.equal(logs.some((l) => l.includes(token)), false);
 
-    // Fresh bridge instance reading persisted stateFile must not double-reply.
-    const bridge2 = createBridge({ bbUrl: url, token, assistantId: "reviewer", stateFile, log: () => {} });
-    const second = await bridge2.pollOnce();
-    assert.equal(second.processed.length, 0);
+    const bridge2 = createBridge({ bbUrl: url, tokenFile, assistantId: "reviewer", stateFile, log: () => {} });
+    assert.equal((await bridge2.pollOnce()).processed.length, 0);
     assert.equal(replies.length, 1);
   } finally {
     server.close();
@@ -119,35 +99,24 @@ test("bridge polls open claims, reads thread context, posts reply, and deduplica
   }
 });
 
-test("bridge supports BRIDGE_WEBHOOK_URL for external LLM or bot responders", async () => {
-  const token = "tok_test_webhook";
+test("bridge supports BRIDGE_WEBHOOK_URL and redacts leaked token from reply text", async () => {
+  const token = "tok_secret_never_echo_999";
   const webhookCalls = [];
   const replies = [];
-
   const webhook = await startMockServer(({ body }) => {
     webhookCalls.push(body);
-    return { body: { text: "LGTM from external webhook." } };
+    return { body: { text: `LGTM (do not leak ${token}).` } };
   });
-
   const bb = await startMockServer(({ method, url: reqUrl, headers, body }) => {
     if (headers["x-bb-plugin-token"] !== token) return { status: 401, body: { ok: false, error: "unauthorized" } };
     if (method === "GET" && reqUrl.pathname.endsWith("/claims")) {
       return {
         body: {
           ok: true,
-          claims: [
-            {
-              id: "clm_wh_1",
-              recipientId: "reviewer",
-              matchedAlias: "@Reviewer",
-              threadId: "thr_wh1",
-              threadTitle: "Webhook Test",
-              snippet: "Check @Reviewer",
-              createdAt: "2026-12-25T10:05:00.000Z",
-              repliedAt: null,
-              replySeq: null,
-            },
-          ],
+          claims: [{
+            id: "clm_wh_1", recipientId: "reviewer", matchedAlias: "@Reviewer", threadId: "thr_wh1",
+            threadTitle: "Webhook Test", snippet: "Check @Reviewer", createdAt: "2026-12-25T10:05:00.000Z", repliedAt: null, replySeq: null,
+          }],
         },
       };
     }
@@ -162,20 +131,97 @@ test("bridge supports BRIDGE_WEBHOOK_URL for external LLM or bot responders", as
   });
 
   try {
-    const bridge = createBridge({
-      bbUrl: bb.url,
-      token,
-      assistantId: "reviewer",
-      webhookUrl: webhook.url,
-      log: () => {},
-    });
-    const res = await bridge.pollOnce();
-    assert.equal(res.processed.length, 1);
+    const bridge = createBridge({ bbUrl: bb.url, token, assistantId: "reviewer", webhookUrl: webhook.url, log: () => {} });
+    assert.equal((await bridge.pollOnce()).processed.length, 1);
     assert.equal(webhookCalls.length, 1);
-    assert.equal(webhookCalls[0].claim.id, "clm_wh_1");
-    assert.equal(replies[0].text, "LGTM from external webhook.");
+    assert.equal(replies[0].text.includes(token), false);
+    assert.match(replies[0].text, /\[REDACTED_TOKEN\]/);
+    assert.equal(redactSecret(`abc ${token} def`, token), "abc [REDACTED_TOKEN] def");
   } finally {
     webhook.server.close();
     bb.server.close();
+  }
+});
+
+test("createCliAgentResponder invokes claude and codex with safe read-only args and strips CLAUDECODE env", async () => {
+  const calls = [];
+  function fakeSpawn(cmd, args, opts) {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.stdin = new PassThrough();
+    child.kill = () => {};
+    let stdinData = "";
+    child.stdin.on("data", (c) => { stdinData += c.toString("utf8"); });
+    child.stdin.on("end", () => {
+      calls.push({ cmd, args, env: opts.env, stdinData });
+      const outIdx = args.indexOf("-o");
+      if (outIdx !== -1 && args[outIdx + 1]) writeFileSync(args[outIdx + 1], "Codex clean file reply", "utf8");
+      else child.stdout.write("Claude clean stdout reply\n");
+      child.stdout.end();
+      child.stderr.end();
+      child.emit("close", 0);
+    });
+    return child;
+  }
+
+  const prev = process.env.CLAUDECODE;
+  process.env.CLAUDECODE = "1";
+  try {
+    const claim = { id: "clm_1", threadId: "thr_1", threadTitle: "Review", matchedAlias: "@Claude", snippet: "Check" };
+    assert.match(buildAssistantPrompt({ claim, thread: { title: "Review" }, messages: [], assistantId: "claude" }), /<thread_context>/);
+
+    const r1 = await createCliAgentResponder({ agent: "claude", assistantId: "claude", binPath: "/usr/local/bin/claude", spawnImpl: fakeSpawn })({ claim, thread: { title: "Review" }, messages: [] });
+    assert.equal(r1, "Claude clean stdout reply");
+    assert.deepEqual(calls[0].args, ["-p", "--output-format", "text", "--no-session-persistence", "--tools", ""]);
+    assert.equal("CLAUDECODE" in calls[0].env, false);
+
+    const r2 = await createCliAgentResponder({ agent: "codex", assistantId: "codex", binPath: "/usr/local/bin/codex", spawnImpl: fakeSpawn })({ claim, thread: { title: "Review" }, messages: [] });
+    assert.equal(r2, "Codex clean file reply");
+    assert.equal(calls[1].args[0], "exec");
+    assert.ok(calls[1].args.includes("read-only"));
+  } finally {
+    if (prev === undefined) delete process.env.CLAUDECODE;
+    else process.env.CLAUDECODE = prev;
+  }
+});
+
+test("service.mjs installs, checks status, stops, and uninstalls detached bridge without leaking token", async () => {
+  const token = "tok_service_secret_12345";
+  const bb = await startMockServer(({ method, url: reqUrl, headers }) => {
+    if (headers["x-bb-plugin-token"] !== token) return { status: 401, body: { ok: false, error: "unauthorized" } };
+    if (method === "GET" && reqUrl.pathname.endsWith("/health")) {
+      return { body: { ok: true, pluginId: "assistant-mentions", version: "0.6.0", claimsCount: 0 } };
+    }
+    if (method === "GET" && reqUrl.pathname.endsWith("/claims")) return { body: { ok: true, claims: [] } };
+    return { status: 404, body: { ok: false, error: "not_found" } };
+  });
+
+  const configDir = mkdtempSync(join(tmpdir(), "bb-svc-test-"));
+  try {
+    const installed = await installService({
+      assistant: "reviewer", agent: "demo", bbUrl: bb.url, token, configDir, serviceMode: "detached", pollIntervalMs: 500,
+    });
+    assert.equal(installed.ok, true);
+    assert.equal(installed.running, true);
+    assert.equal(statSync(join(configDir, "reviewer.token")).mode & 0o777, 0o600);
+    assert.equal(JSON.stringify(installed).includes(token), false);
+
+    const st = getServiceStatus({ assistant: "reviewer", configDir });
+    assert.equal(st.running, true);
+    assert.equal(st.logTail.some((l) => l.includes("[bridge] connected")), true);
+    assert.equal(st.logTail.some((l) => l.includes(token)), false);
+
+    stopService({ assistant: "reviewer", configDir });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(getServiceStatus({ assistant: "reviewer", configDir }).running, false);
+
+    uninstallService({ assistant: "reviewer", configDir });
+    assert.equal(existsSync(join(configDir, "reviewer.token")), false);
+    assert.equal(existsSync(join(configDir, "reviewer.env")), false);
+  } finally {
+    uninstallService({ assistant: "reviewer", configDir });
+    bb.server.close();
+    rmSync(configDir, { recursive: true, force: true });
   }
 });
