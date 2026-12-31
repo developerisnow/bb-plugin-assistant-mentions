@@ -12,6 +12,7 @@ import { assertLocalhostUrl, redactSecret } from "./agent-responder.mjs";
 
 const API_PREFIX = "/api/v1/plugins/assistant-mentions/http";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const DEFAULT_REPLY_WAIT_TIMEOUT_MS = 3 * 60 * 60_000;
 
 export function readBrokerSecret({ itemName, brokerBin, taskRef, timeoutMs = 60_000, execFileImpl = execFile }) {
   const bin = (brokerBin || join(homedir(), ".local/bin/secret-broker-mcp")).trim();
@@ -153,8 +154,14 @@ export function createMulticaBridge(config) {
   const fetchImpl = config.fetchImpl ?? fetch;
   const log = config.logger ?? console;
   const maxAttempts = Math.max(1, Math.min(10, Number(config.maxAttempts ?? 3) || 3));
+  const replyWaitTimeoutMs = Math.max(
+    1_000,
+    Math.min(24 * 60 * 60_000, Number(config.replyWaitTimeoutMs ?? DEFAULT_REPLY_WAIT_TIMEOUT_MS) || DEFAULT_REPLY_WAIT_TIMEOUT_MS),
+  );
+  const nowMs = typeof config.nowMs === "function" ? config.nowMs : () => Date.now();
   const attempts = new Map();
   const unlinkedNotified = new Set();
+  const timedOutNotified = new Set();
 
   async function bbJson(method, path, body) {
     const res = await fetchImpl(`${bbUrl}${API_PREFIX}${path}`, {
@@ -189,6 +196,7 @@ export function createMulticaBridge(config) {
   async function pollOnce() {
     let sentCount = 0;
     let repliedCount = 0;
+    let timedOutCount = 0;
     const pendingRes = await bbJson("GET", "/multica/dispatches?status=pending&limit=20");
     for (const d of pendingRes.dispatches ?? []) {
       const n = (attempts.get(d.id) ?? 0) + 1;
@@ -222,13 +230,42 @@ export function createMulticaBridge(config) {
     const sentRes = await bbJson("GET", "/multica/dispatches?status=sent&limit=20");
     for (const d of sentRes.dispatches ?? []) {
       if (!d.issueId || !d.parentCommentId || !d.multicaCommentId) continue;
-      if (d.sentAt && Date.now() - Date.parse(d.sentAt) > 30 * 60_000) continue;
+      if (timedOutNotified.has(d.id)) continue;
       try {
         const raw = await mcJson("GET", `/api/issues/${encodeURIComponent(d.issueId)}/comments?thread=${encodeURIComponent(d.parentCommentId)}&tail=50`);
         const comments = Array.isArray(raw) ? raw : Array.isArray(raw?.comments) ? raw.comments : [];
         const match = findAgentReply(comments, d.multicaCommentId, d.sentAt, d.agentUuid, d.parentCommentId);
-        if (!match) continue;
-        if (match.kind === "unlinked") {
+        if (match && match.kind === "reply") {
+          const replyUrl = buildCommentUrl(config.multicaWebUrl || multicaApiUrl, config.multicaWorkspaceSlug, d.issueKey, match.id);
+          await bbJson("POST", "/multica/dispatches/reply", {
+            dispatchId: d.id, replyCommentId: match.id, replyCommentUrl: replyUrl, replyParentId: match.parentId, text: match.content,
+          });
+          unlinkedNotified.delete(d.id);
+          repliedCount++;
+          log.log(`[multica-bridge] reply delivered dispatch=${d.id} reply=${match.id} thread=${d.threadId}`);
+          continue;
+        }
+
+        const elapsedMs = d.sentAt ? nowMs() - Date.parse(d.sentAt) : 0;
+        if (Number.isFinite(elapsedMs) && elapsedMs >= replyWaitTimeoutMs) {
+          const threadUrl = buildCommentUrl(config.multicaWebUrl || multicaApiUrl, config.multicaWorkspaceSlug, d.issueKey, d.parentCommentId);
+          const waitHours = Math.round((replyWaitTimeoutMs / 3_600_000) * 10) / 10;
+          try {
+            await bbJson("POST", "/multica/dispatches/timeout", {
+              dispatchId: d.id, threadUrl, waitHours,
+            });
+            timedOutNotified.add(d.id);
+            unlinkedNotified.delete(d.id);
+            timedOutCount++;
+            log.log(`[multica-bridge] wait timeout notice posted dispatch=${d.id} thread=${d.threadId}`);
+          } catch (timeoutErr) {
+            if (!String(timeoutErr?.message || "").includes("HTTP 404")) throw timeoutErr;
+            timedOutNotified.add(d.id);
+          }
+          continue;
+        }
+
+        if (match && match.kind === "unlinked") {
           if (!d.unlinkedCommentId && !unlinkedNotified.has(d.id)) {
             const threadUrl = buildCommentUrl(config.multicaWebUrl || multicaApiUrl, config.multicaWorkspaceSlug, d.issueKey, d.parentCommentId);
             try {
@@ -242,21 +279,13 @@ export function createMulticaBridge(config) {
               unlinkedNotified.add(d.id);
             }
           }
-          continue;
         }
-        const replyUrl = buildCommentUrl(config.multicaWebUrl || multicaApiUrl, config.multicaWorkspaceSlug, d.issueKey, match.id);
-        await bbJson("POST", "/multica/dispatches/reply", {
-          dispatchId: d.id, replyCommentId: match.id, replyCommentUrl: replyUrl, replyParentId: match.parentId, text: match.content,
-        });
-        unlinkedNotified.delete(d.id);
-        repliedCount++;
-        log.log(`[multica-bridge] reply delivered dispatch=${d.id} reply=${match.id} thread=${d.threadId}`);
       } catch (err) {
         const msg = redactSecret(redactSecret(err instanceof Error ? err.message : String(err), bbToken), tokenLoader.peek());
         log.error(`[multica-bridge] reply poll dispatch=${d.id} error=${msg}`);
       }
     }
-    return { sentCount, repliedCount };
+    return timedOutCount > 0 ? { sentCount, repliedCount, timedOutCount } : { sentCount, repliedCount };
   }
 
   return { pollOnce };
@@ -278,6 +307,7 @@ async function main() {
     brokerBin: process.env.SECRET_BROKER_BIN || "",
     brokerTaskRef: process.env.SECRET_BROKER_TASK_REF || "",
     maxAttempts: process.env.BRIDGE_MAX_ATTEMPTS || 3,
+    replyWaitTimeoutMs: process.env.BRIDGE_REPLY_WAIT_TIMEOUT_MS,
   });
   await bridge.pollOnce();
   if (once) return;

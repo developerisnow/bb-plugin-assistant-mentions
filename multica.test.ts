@@ -5,7 +5,16 @@ import { join } from "node:path";
 import test from "node:test";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createMulticaApiClient, createMulticaTokenResolver, findAgentReplyAfter, readPrivateTokenFile } from "./multica-client.ts";
-import { extractMulticaMentions, parseMulticaAgentsJson, parseMulticaTargetsJson, parseMulticaTokenSource } from "./multica-types.ts";
+import { DEFAULT_REPLY_WATCH_TTL_MS, registerMulticaProvider } from "./multica-provider.ts";
+import { MULTICA_MIGRATIONS } from "./multica-store.ts";
+import {
+  extractMulticaMentions,
+  formatGetbbTimeoutNotice,
+  isMulticaBridgeMessage,
+  parseMulticaAgentsJson,
+  parseMulticaTargetsJson,
+  parseMulticaTokenSource,
+} from "./multica-types.ts";
 import plugin from "./server.ts";
 
 const AGENT_OMPI = {
@@ -628,5 +637,224 @@ test("named Multica routes show flat/thread/agent before sending, dispatch by ro
     assert.ok(instr && instr.includes("@route-video") && instr.includes("готово") && instr.includes("[From: <Agent>]"));
   } finally {
     await host.harness.lifecycle.dispose();
+  }
+});
+
+test("3h wait window: POST /multica/dispatches/timeout posts one thread-link line without false claims, and direct mode handles 40m reply + >3h timeout", async () => {
+  assert.equal(DEFAULT_REPLY_WATCH_TTL_MS, 3 * 60 * 60_000);
+  const ROOT = TARGET_A.parentCommentId;
+  const REQ_1 = "11111111-1111-4111-8111-000000000075";
+  const threadUrl = `https://bb.example.com/demo/issues/OPS-10#comment-${ROOT}`;
+
+  // 1. Format check: single line, thread link, [no-ping], recognized as bridge message (0 false claims)
+  const line = formatGetbbTimeoutNotice({ agentName: "OMPi-1", issueKey: "OPS-10", threadUrl, waitHours: 3 });
+  assert.equal(line.includes("\n"), false);
+  assert.ok(line.includes(threadUrl) && line.includes("3h") && line.includes("[no-ping]"));
+  assert.equal(isMulticaBridgeMessage(line), true);
+
+  // 2. Server HTTP contract: POST /multica/dispatches/timeout is idempotent and suppresses external-assistant claims
+  const sentNotices: string[] = [];
+  let seq = 1;
+  const thr = makeThread("thr_timeout1");
+  const host = createFakePluginHost({
+    pluginId: "assistant-mentions",
+    appUrl: "https://bb.example.com",
+    settings: {
+      publicUrl: "https://bb.example.com",
+      assistants: JSON.stringify([
+        { id: "ava", name: "Helper Assistant", description: "External assistant", aliases: ["Helper", "OMPi-1"] },
+      ]),
+      multicaEnabled: true,
+      multicaMode: "bridge",
+      multicaAgents: JSON.stringify([AGENT_OMPI]),
+      multicaTargets: JSON.stringify([{ ...TARGET_A, defaultAgentId: "ompi-1", aliases: ["ops-a"] }]),
+    },
+    sdk: {
+      projects: { list: async () => [{ id: "proj_1", name: "Demo" }] },
+      threads: {
+        get: async () => thr,
+        timeline: async () => ({ maxSeq: seq, rows: [] }),
+        queuedMessages: { list: async () => [] },
+        send: async (args: { input: Array<{ text?: string }> }) => {
+          sentNotices.push(args.input[0]?.text ?? "");
+          seq += 1;
+          return { ok: true, delivery: "sent", messageSequence: seq };
+        },
+      },
+    } as never,
+  });
+
+  try {
+    await plugin(host.bb);
+    const hook = host.harness.inspection.registrations.hooks["message.dispatch"]!;
+    await hook(makeDispatchCtx(thr, "@ops-a long render job"));
+    const dId = ((await fetchJson(host, "GET", "/multica/dispatches")).data.dispatches as Array<Record<string, unknown>>)[0].id as string;
+    await fetchJson(host, "POST", "/multica/dispatches/sent", {
+      dispatchId: dId,
+      multicaCommentId: REQ_1,
+      multicaCommentUrl: `https://bb.example.com/demo/issues/OPS-10#comment-${REQ_1}`,
+    });
+
+    const t1 = await fetchJson(host, "POST", "/multica/dispatches/timeout", {
+      dispatchId: dId,
+      threadUrl,
+      waitHours: 3,
+    });
+    assert.equal(t1.status, 200);
+    assert.equal(t1.data.duplicate, false);
+    const disp1 = t1.data.dispatch as Record<string, unknown>;
+    assert.equal(disp1.status, "timed_out");
+    assert.ok(disp1.timedOutAt);
+    assert.equal(typeof disp1.timeoutNoticeSeq, "number");
+    const timeoutText = sentNotices.at(-1)!;
+    assert.equal(timeoutText.includes("\n"), false);
+    assert.ok(timeoutText.includes(threadUrl) && timeoutText.includes("[no-ping]"));
+
+    // Repeat call is strictly idempotent (zero duplicate notice)
+    const countBefore = sentNotices.length;
+    const t2 = await fetchJson(host, "POST", "/multica/dispatches/timeout", {
+      dispatchId: dId,
+      threadUrl,
+      waitHours: 3,
+    });
+    assert.equal(t2.status, 200);
+    assert.equal(t2.data.duplicate, true);
+    assert.equal(sentNotices.length, countBefore);
+
+    // Timeout notice echoed into message.dispatch creates zero external-assistant claims and zero new Multica dispatches
+    await hook(makeDispatchCtx(thr, timeoutText));
+    const claims = (await fetchJson(host, "GET", "/claims?includeReplied=true")).data.claims as unknown[];
+    assert.equal(claims.length, 0);
+    const allDisps = (await fetchJson(host, "GET", "/multica/dispatches")).data.dispatches as unknown[];
+    assert.equal(allDisps.length, 1);
+
+    const statusRes = await fetchJson(host, "GET", "/multica/status");
+    assert.equal((statusRes.data.dispatches as Record<string, number>).timed_out, 1);
+  } finally {
+    await host.harness.lifecycle.dispose();
+  }
+
+  // 3. Direct mode with simulated clock: +40m reply succeeds; +3h01m unanswered dispatch times out with one thread-link line
+  const directNotices: string[] = [];
+  let directSeq = 1;
+  const t0 = Date.parse("2026-12-31T12:00:00Z");
+  let fakeNow = t0;
+  let postCounter = 0;
+  const REQ_40M = "11111111-1111-4111-8111-000000000040";
+  const REQ_3H = "11111111-1111-4111-8111-000000000180";
+  const REP_40M = "44444444-4444-4444-8444-000000000040";
+  let directComments: Array<Record<string, unknown>> = [];
+
+  const directHost = createFakePluginHost({
+    pluginId: "assistant-mentions",
+    appUrl: "https://bb.example.com",
+    sdk: {
+      threads: {
+        send: async (args: { input: Array<{ text?: string }> }) => {
+          directNotices.push(args.input[0]?.text ?? "");
+          directSeq += 1;
+          return { ok: true, delivery: "sent", messageSequence: directSeq };
+        },
+      },
+    } as never,
+  });
+
+  try {
+    const db = directHost.bb.storage.database();
+    directHost.bb.storage.migrate(db, [...MULTICA_MIGRATIONS]);
+    const dirTokenVar = "BB_TEST_MULTICA_DIRECT_3H_TOK";
+    process.env[dirTokenVar] = "pat_direct_test_token_3h";
+    const prov = registerMulticaProvider({
+      bb: directHost.bb,
+      db,
+      nowMs: () => fakeNow,
+      getConfig: () => ({
+        enabled: true,
+        mode: "direct",
+        apiUrl: "http://127.0.0.1:18531",
+        webUrl: "https://bb.example.com",
+        workspaceSlug: "demo",
+        workspaceId: "22222222-2222-4222-8222-222222222222",
+        tokenSource: `env:${dirTokenVar}`,
+        brokerBin: "",
+        brokerTaskRef: "",
+        agentLabel: "Multica Agents",
+        targetLabel: "Multica Flats & Threads",
+        agents: [AGENT_OMPI],
+        targets: [{ ...TARGET_A, defaultAgentId: "ompi-1", aliases: ["ops-a"] }],
+      }),
+      fetchImpl: async (url, init = {}) => {
+        const u = String(url);
+        if (init.method === "POST" && u.endsWith(`/api/issues/${TARGET_A.issueId}/comments`)) {
+          postCounter += 1;
+          const id = postCounter === 1 ? REQ_40M : REQ_3H;
+          directComments.push({ id, parent_id: ROOT, author_type: "member", author_id: "u1", content: String(init.body), created_at: new Date(fakeNow).toISOString() });
+          return new Response(JSON.stringify({ id, issue_id: TARGET_A.issueId, parent_id: ROOT, created_at: new Date(fakeNow).toISOString() }), { status: 201 });
+        }
+        if (u.includes(`/api/issues/${TARGET_A.issueId}/comments?thread=${ROOT}`)) {
+          return new Response(JSON.stringify(directComments), { status: 200 });
+        }
+        throw new Error(`Unexpected direct URL ${u}`);
+      },
+    });
+
+    prov.captureFromMessage({
+      text: "@ops-a 40m video render",
+      sourceKind: "message.dispatch",
+      dedupePrefix: "d_40m",
+      authorKind: "user",
+      projectId: "proj_1",
+      projectName: "Demo",
+      threadId: "thr_d40m",
+      threadTitle: "40m",
+      permalink: "https://bb.example.com/projects/proj_1/threads/thr_d40m",
+    });
+    prov.captureFromMessage({
+      text: "@ops-a 3h stuck render",
+      sourceKind: "message.dispatch",
+      dedupePrefix: "d_3h",
+      authorKind: "user",
+      projectId: "proj_1",
+      projectName: "Demo",
+      threadId: "thr_d3h",
+      threadTitle: "3h",
+      permalink: "https://bb.example.com/projects/proj_1/threads/thr_d3h",
+    });
+
+    await prov.runDirectTick();
+    // Anchor both sent_at timestamps deterministically to t0
+    db.prepare("UPDATE multica_dispatches SET sent_at = ?").run(new Date(t0).toISOString());
+
+    // At +40m: reply arrives for REQ_40M -> delivered cleanly; REQ_3H stays sent
+    fakeNow = t0 + 40 * 60_000;
+    directComments.push({
+      id: REP_40M,
+      parent_id: REQ_40M,
+      author_type: "agent",
+      author_id: AGENT_OMPI.agentId,
+      content: "Rendered in 40 minutes.",
+      created_at: new Date(fakeNow).toISOString(),
+    });
+    await prov.runDirectTick();
+    const after40 = prov.store.listDispatches();
+    assert.equal(after40.find((d) => d.threadId === "thr_d40m")?.status, "replied");
+    assert.equal(after40.find((d) => d.threadId === "thr_d3h")?.status, "sent");
+    assert.ok(directNotices.some((n) => n.includes("Rendered in 40 minutes.")));
+
+    // At +3h01m: REQ_3H times out with single-line notice containing thread URL
+    fakeNow = t0 + 181 * 60_000;
+    await prov.runDirectTick();
+    const after3h = prov.store.listDispatches();
+    assert.equal(after3h.find((d) => d.threadId === "thr_d3h")?.status, "timed_out");
+    const timeoutNotices = directNotices.filter((n) => n.includes("No reply from OMPi-1") && n.includes(threadUrl));
+    assert.equal(timeoutNotices.length, 1);
+
+    // Repeat tick never re-notifies
+    fakeNow = t0 + 200 * 60_000;
+    await prov.runDirectTick();
+    assert.equal(directNotices.filter((n) => n.includes("No reply from OMPi-1")).length, 1);
+    delete process.env[dirTokenVar];
+  } finally {
+    await directHost.harness.lifecycle.dispose();
   }
 });

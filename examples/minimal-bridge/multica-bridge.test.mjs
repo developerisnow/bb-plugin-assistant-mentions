@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createBrokerTokenLoader, createMulticaBridge } from "./multica-bridge.mjs";
+import {
+  DEFAULT_REPLY_WAIT_TIMEOUT_MS,
+  createBrokerTokenLoader,
+  createMulticaBridge,
+} from "./multica-bridge.mjs";
 
 const WS_ID = "22222222-2222-4222-8222-222222222222";
 const ISSUE_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -233,4 +237,101 @@ test("multica-bridge routes concurrent dialogs strictly by parent_id, ignores fo
   assert.equal(deliveredReplies[1].dispatchId, "mcd_1");
   assert.equal(deliveredReplies[1].text, "Dialog 1 late answer");
   assert.equal(dispatches[0].status, "replied");
+});
+
+test("multica-bridge waits 3 hours by default: delivers reply after 40 minutes and posts one thread-link timeout notice after 3 hours", async () => {
+  assert.equal(DEFAULT_REPLY_WAIT_TIMEOUT_MS, 3 * 60 * 60_000);
+  const OUT_LONG = "aaaaaaaa-0040-4aaa-8aaa-aaaaaaaaaaaa";
+  const REP_LONG = "dddddddd-0040-4ddd-8ddd-dddddddddddd";
+  const OUT_STUCK = "aaaaaaaa-0180-4aaa-8aaa-aaaaaaaaaaaa";
+  const t0 = Date.parse("2026-12-31T12:00:00Z");
+  let fakeNow = t0;
+
+  const dispatches = [
+    {
+      id: "mcd_40m", threadId: "thr_40m", agentUuid: AGENT_UUID, agentName: "OMPi-1",
+      issueId: ISSUE_ID, issueKey: "OPS-10", parentCommentId: PARENT_ID,
+      multicaCommentId: OUT_LONG, sentAt: new Date(t0).toISOString(), status: "sent",
+    },
+    {
+      id: "mcd_3h", threadId: "thr_3h", agentUuid: AGENT_UUID, agentName: "OMPi-1",
+      issueId: ISSUE_ID, issueKey: "OPS-10", parentCommentId: PARENT_ID,
+      multicaCommentId: OUT_STUCK, sentAt: new Date(t0).toISOString(), status: "sent",
+    },
+  ];
+  let threadComments = [
+    { id: OUT_LONG, parent_id: PARENT_ID, author_type: "member", author_id: "m1", content: "long render <!-- getbb-dispatch:mcd_40m -->", created_at: new Date(t0).toISOString() },
+    { id: OUT_STUCK, parent_id: PARENT_ID, author_type: "member", author_id: "m1", content: "stuck job <!-- getbb-dispatch:mcd_3h -->", created_at: new Date(t0).toISOString() },
+  ];
+
+  const deliveredReplies = [];
+  const deliveredTimeouts = [];
+  const bridge = createMulticaBridge({
+    bbUrl: "http://127.0.0.1:38886",
+    bbToken: "bb_tok_123456",
+    multicaApiUrl: "http://127.0.0.1:18531",
+    multicaWebUrl: "https://bb.example.com",
+    multicaWorkspaceSlug: "demo",
+    multicaWorkspaceId: WS_ID,
+    nowMs: () => fakeNow,
+    tokenLoader: createBrokerTokenLoader({ source: "broker:test", readBroker: async () => "pat_test_123" }),
+    logger: { log() {}, error() {} },
+    fetchImpl: async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes("status=pending")) return new Response(JSON.stringify({ ok: true, dispatches: [] }), { status: 200 });
+      if (u.includes("status=sent")) {
+        return new Response(JSON.stringify({ ok: true, dispatches: dispatches.filter((d) => d.status === "sent") }), { status: 200 });
+      }
+      if (u.includes(`/api/issues/${ISSUE_ID}/comments?thread=${PARENT_ID}`)) {
+        return new Response(JSON.stringify(threadComments), { status: 200 });
+      }
+      if (u.endsWith("/multica/dispatches/reply")) {
+        const body = JSON.parse(String(init.body));
+        const d = dispatches.find((x) => x.id === body.dispatchId);
+        d.status = "replied";
+        deliveredReplies.push(body);
+        return new Response(JSON.stringify({ ok: true, duplicate: false }), { status: 200 });
+      }
+      if (u.endsWith("/multica/dispatches/timeout")) {
+        const body = JSON.parse(String(init.body));
+        const d = dispatches.find((x) => x.id === body.dispatchId);
+        d.status = "timed_out";
+        deliveredTimeouts.push(body);
+        return new Response(JSON.stringify({ ok: true, duplicate: false }), { status: 200 });
+      }
+      throw new Error(`Unexpected URL ${u}`);
+    },
+  });
+
+  // At +40 minutes (previously dropped at >30m): reply for mcd_40m arrives and is delivered; mcd_3h stays waiting with 0 timeout
+  fakeNow = t0 + 40 * 60_000;
+  threadComments = [
+    ...threadComments,
+    { id: REP_LONG, parent_id: OUT_LONG, author_type: "agent", author_id: AGENT_UUID, content: "Long video done at 40m.", created_at: new Date(fakeNow).toISOString() },
+  ];
+  assert.deepEqual(await bridge.pollOnce(), { sentCount: 0, repliedCount: 1 });
+  assert.equal(deliveredReplies.length, 1);
+  assert.equal(deliveredReplies[0].dispatchId, "mcd_40m");
+  assert.equal(deliveredReplies[0].text, "Long video done at 40m.");
+  assert.equal(deliveredTimeouts.length, 0);
+  assert.equal(dispatches[1].status, "sent");
+
+  // At +2h55m: still inside the 3h window -> still waiting, no timeout yet
+  fakeNow = t0 + 175 * 60_000;
+  assert.deepEqual(await bridge.pollOnce(), { sentCount: 0, repliedCount: 0 });
+  assert.equal(deliveredTimeouts.length, 0);
+
+  // At +3h01m: mcd_3h exceeds 3h with no reply -> posts one timeout notice with thread URL and transitions to timed_out
+  fakeNow = t0 + 181 * 60_000;
+  assert.deepEqual(await bridge.pollOnce(), { sentCount: 0, repliedCount: 0, timedOutCount: 1 });
+  assert.equal(deliveredTimeouts.length, 1);
+  assert.equal(deliveredTimeouts[0].dispatchId, "mcd_3h");
+  assert.equal(deliveredTimeouts[0].waitHours, 3);
+  assert.ok(deliveredTimeouts[0].threadUrl.endsWith(`#comment-${PARENT_ID}`));
+  assert.equal(dispatches[1].status, "timed_out");
+
+  // Subsequent poll does NOT duplicate timeout notice
+  fakeNow = t0 + 190 * 60_000;
+  assert.deepEqual(await bridge.pollOnce(), { sentCount: 0, repliedCount: 0 });
+  assert.equal(deliveredTimeouts.length, 1);
 });
