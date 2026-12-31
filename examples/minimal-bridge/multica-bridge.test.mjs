@@ -65,8 +65,8 @@ test("multica-bridge sends pending dispatch with broker token, delivers reply ba
     }
     if (u.includes(`/api/issues/${ISSUE_ID}/comments?thread=${PARENT_ID}`)) {
       return new Response(JSON.stringify([
-        { id: OUT_COMMENT_ID, author_type: "member", author_id: "m1", content: "hi <!-- getbb-dispatch:mcd_1 -->", created_at: sentAtIso },
-        { id: REPLY_COMMENT_ID, author_type: "agent", author_id: AGENT_UUID, content: "Backup verified OK.", created_at: replyAtIso },
+        { id: OUT_COMMENT_ID, parent_id: PARENT_ID, author_type: "member", author_id: "m1", content: "hi <!-- getbb-dispatch:mcd_1 -->", created_at: sentAtIso },
+        { id: REPLY_COMMENT_ID, parent_id: OUT_COMMENT_ID, author_type: "agent", author_id: AGENT_UUID, content: "Backup verified OK.", created_at: replyAtIso },
       ]), { status: 200 });
     }
     if (u.endsWith("/multica/dispatches/reply")) {
@@ -142,4 +142,95 @@ test("multica-bridge caps failed retries and redacts broker token from error log
   assert.equal(failedPosts.length, 1);
   assert.ok(errLogs.every((l) => !l.includes(secretTok)));
   assert.ok(!failedPosts[0].error.includes(secretTok));
+});
+
+test("multica-bridge routes concurrent dialogs strictly by parent_id, ignores foreign submissions, and hints unlinked replies without closing wait", async () => {
+  const OTHER_COMMENT = "77777777-7777-4777-8777-777777777777";
+  const OUT_1 = "aaaaaaaa-0001-4aaa-8aaa-aaaaaaaaaaaa";
+  const OUT_2 = "aaaaaaaa-0002-4aaa-8aaa-aaaaaaaaaaaa";
+  const FOREIGN = "bbbbbbbb-0024-4bbb-8bbb-bbbbbbbbbbbb";
+  const UNLINKED = "cccccccc-0099-4ccc-8ccc-cccccccccccc";
+  const REP_2 = "dddddddd-0002-4ddd-8ddd-dddddddddddd";
+  const REP_1 = "dddddddd-0001-4ddd-8ddd-dddddddddddd";
+  const now = Date.now();
+  const ts = (offsetSec) => new Date(now + offsetSec * 1000).toISOString();
+
+  const dispatches = [
+    { id: "mcd_1", threadId: "thr_1", agentUuid: AGENT_UUID, agentName: "OMPi-1", issueId: ISSUE_ID, issueKey: "OPS-10", parentCommentId: PARENT_ID, multicaCommentId: OUT_1, sentAt: ts(-60), status: "sent", unlinkedCommentId: null },
+    { id: "mcd_2", threadId: "thr_2", agentUuid: AGENT_UUID, agentName: "OMPi-1", issueId: ISSUE_ID, issueKey: "OPS-10", parentCommentId: PARENT_ID, multicaCommentId: OUT_2, sentAt: ts(-55), status: "sent", unlinkedCommentId: null },
+  ];
+  let threadComments = [
+    { id: OUT_1, parent_id: PARENT_ID, author_type: "member", author_id: "m1", content: "q1 <!-- getbb-dispatch:mcd_1 -->", created_at: ts(-60) },
+    { id: OUT_2, parent_id: PARENT_ID, author_type: "member", author_id: "m1", content: "q2 <!-- getbb-dispatch:mcd_2 -->", created_at: ts(-55) },
+    { id: FOREIGN, parent_id: OTHER_COMMENT, author_type: "agent", author_id: AGENT_UUID, content: "Unrelated submission #24", created_at: ts(-45) },
+  ];
+
+  const deliveredReplies = [];
+  const deliveredUnlinked = [];
+  const bridge = createMulticaBridge({
+    bbUrl: "http://127.0.0.1:38886",
+    bbToken: "bb_tok_123456",
+    multicaApiUrl: "http://127.0.0.1:18531",
+    multicaWebUrl: "https://bb.example.com",
+    multicaWorkspaceSlug: "demo",
+    multicaWorkspaceId: WS_ID,
+    tokenLoader: createBrokerTokenLoader({ source: "broker:test", readBroker: async () => "pat_test_123" }),
+    logger: { log() {}, error() {} },
+    fetchImpl: async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes("status=pending")) return new Response(JSON.stringify({ ok: true, dispatches: [] }), { status: 200 });
+      if (u.includes("status=sent")) {
+        return new Response(JSON.stringify({ ok: true, dispatches: dispatches.filter((d) => d.status === "sent") }), { status: 200 });
+      }
+      if (u.includes(`/api/issues/${ISSUE_ID}/comments?thread=${PARENT_ID}`)) {
+        return new Response(JSON.stringify(threadComments), { status: 200 });
+      }
+      if (u.endsWith("/multica/dispatches/unlinked")) {
+        const body = JSON.parse(String(init.body));
+        const d = dispatches.find((x) => x.id === body.dispatchId);
+        d.unlinkedCommentId = body.unlinkedCommentId;
+        deliveredUnlinked.push(body);
+        return new Response(JSON.stringify({ ok: true, duplicate: false }), { status: 200 });
+      }
+      if (u.endsWith("/multica/dispatches/reply")) {
+        const body = JSON.parse(String(init.body));
+        const d = dispatches.find((x) => x.id === body.dispatchId);
+        assert.equal(body.replyParentId, d.multicaCommentId);
+        d.status = "replied";
+        deliveredReplies.push(body);
+        return new Response(JSON.stringify({ ok: true, duplicate: false }), { status: 200 });
+      }
+      throw new Error(`Unexpected URL ${u}`);
+    },
+  });
+
+  // Poll 1: foreign submission #24 ignored completely -> 0 replies, 0 unlinked hints, both stay 'sent'
+  assert.deepEqual(await bridge.pollOnce(), { sentCount: 0, repliedCount: 0 });
+  assert.equal(deliveredReplies.length, 0);
+  assert.equal(deliveredUnlinked.length, 0);
+
+  // Poll 2: unlinked thread-root reply -> thread link hint sent once per dispatch, waiting stays open
+  threadComments = [...threadComments, { id: UNLINKED, parent_id: PARENT_ID, author_type: "agent", author_id: AGENT_UUID, content: "Unlinked note", created_at: ts(-35) }];
+  assert.deepEqual(await bridge.pollOnce(), { sentCount: 0, repliedCount: 0 });
+  assert.equal(deliveredReplies.length, 0);
+  assert.equal(deliveredUnlinked.length, 2);
+  assert.ok(deliveredUnlinked.every((x) => x.threadUrl.endsWith(`#comment-${PARENT_ID}`)));
+  await bridge.pollOnce();
+  assert.equal(deliveredUnlinked.length, 2);
+
+  // Poll 3: dialog 2 direct reply arrives BEFORE dialog 1 -> only dialog 2 closes with its own reply
+  threadComments = [...threadComments, { id: REP_2, parent_id: OUT_2, author_type: "agent", author_id: AGENT_UUID, content: "Dialog 2 answer", created_at: ts(-20) }];
+  assert.deepEqual(await bridge.pollOnce(), { sentCount: 0, repliedCount: 1 });
+  assert.equal(deliveredReplies.length, 1);
+  assert.equal(deliveredReplies[0].dispatchId, "mcd_2");
+  assert.equal(deliveredReplies[0].text, "Dialog 2 answer");
+  assert.equal(dispatches[0].status, "sent");
+
+  // Poll 4: late direct reply for dialog 1 arrives -> dialog 1 receives its own reply cleanly
+  threadComments = [...threadComments, { id: REP_1, parent_id: OUT_1, author_type: "agent", author_id: AGENT_UUID, content: "Dialog 1 late answer", created_at: ts(-5) }];
+  assert.deepEqual(await bridge.pollOnce(), { sentCount: 0, repliedCount: 1 });
+  assert.equal(deliveredReplies.length, 2);
+  assert.equal(deliveredReplies[1].dispatchId, "mcd_1");
+  assert.equal(deliveredReplies[1].text, "Dialog 1 late answer");
+  assert.equal(dispatches[0].status, "replied");
 });

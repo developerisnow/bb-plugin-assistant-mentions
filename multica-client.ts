@@ -157,33 +157,73 @@ export interface MulticaCommentItem {
   deleted_at?: string | null;
 }
 
+export type MulticaReplyMatch =
+  | { kind: "reply"; id: string; parentId: string; content: string; createdAt: string }
+  | { kind: "unlinked"; id: string; createdAt: string };
+
 export function findAgentReplyAfter(p: {
   comments: readonly MulticaCommentItem[];
   afterCommentId: string;
+  threadRootId?: string | null;
   afterCreatedAt: string | null;
   expectedAgentUuid: string;
-}): { id: string; content: string; createdAt: string } | null {
+}): MulticaReplyMatch | null {
+  const reqId = String(p.afterCommentId ?? "").trim().toLowerCase();
+  if (!reqId) return null;
+  const rootId = String(p.threadRootId ?? "").trim().toLowerCase();
   const targetAgent = p.expectedAgentUuid.toLowerCase();
   const afterMs = p.afterCreatedAt ? Date.parse(p.afterCreatedAt) : NaN;
-  const sorted = [...p.comments].sort((a, b) => String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")));
-  let seenOutbound = false;
+  const sorted = [...p.comments].sort((a, b) => {
+    const cmp = String(a.created_at ?? "").localeCompare(String(b.created_at ?? ""));
+    return cmp !== 0 ? cmp : String(a.id ?? "").localeCompare(String(b.id ?? ""));
+  });
 
+  // Pass 1: strict direct reply whose parent_id equals this request comment's id.
+  // Never mis-attributes foreign replies (different parent_id) and always wins over unlinked comments.
   for (const c of sorted) {
     if (!c || c.deleted_at) continue;
-    if (c.id === p.afterCommentId) {
+    const content = typeof c.content === "string" ? c.content : "";
+    if (!content.trim() || content.includes("<!-- getbb-dispatch:")) continue;
+    if (String(c.author_type ?? "").toLowerCase() !== "agent") continue;
+    if (String(c.author_id ?? "").toLowerCase() !== targetAgent) continue;
+    const parentId = String(c.parent_id ?? "").trim().toLowerCase();
+    if (parentId === reqId) {
+      return {
+        kind: "reply",
+        id: c.id,
+        parentId,
+        content: content.trim(),
+        createdAt: c.created_at || new Date().toISOString(),
+      };
+    }
+  }
+
+  // Pass 2: detect an unlinked reply posted directly to the thread root (or without parent_id)
+  // strictly after our outbound request. Foreign replies to other comments are ignored completely.
+  let seenOutbound = false;
+  for (const c of sorted) {
+    if (!c || c.deleted_at) continue;
+    if (String(c.id ?? "").trim().toLowerCase() === reqId) {
       seenOutbound = true;
       continue;
     }
     const content = typeof c.content === "string" ? c.content : "";
-    if (content.includes("<!-- getbb-dispatch:")) continue;
+    if (!content.trim() || content.includes("<!-- getbb-dispatch:")) continue;
     if (String(c.author_type ?? "").toLowerCase() !== "agent") continue;
     if (String(c.author_id ?? "").toLowerCase() !== targetAgent) continue;
 
     const cMs = c.created_at ? Date.parse(c.created_at) : NaN;
     const isAfter = seenOutbound || (Number.isFinite(afterMs) && Number.isFinite(cMs) && cMs > afterMs);
     if (!isAfter) continue;
-    if (!content.trim()) continue;
-    return { id: c.id, content: content.trim(), createdAt: c.created_at || new Date().toISOString() };
+
+    const parentId = String(c.parent_id ?? "").trim().toLowerCase();
+    if (!parentId || (rootId && parentId === rootId)) {
+      return {
+        kind: "unlinked",
+        id: c.id,
+        createdAt: c.created_at || new Date().toISOString(),
+      };
+    }
   }
   return null;
 }
@@ -257,7 +297,7 @@ export function createMulticaApiClient(opts: {
   }
 
   async function listThreadComments(p: { issueId: string; parentCommentId: string }): Promise<MulticaCommentItem[]> {
-    const qs = new URLSearchParams({ thread: p.parentCommentId, tail: "30" });
+    const qs = new URLSearchParams({ thread: p.parentCommentId, tail: "50" });
     const raw = await request<MulticaCommentItem[] | { comments?: MulticaCommentItem[] }>(
       "GET",
       `/api/issues/${encodeURIComponent(p.issueId)}/comments?${qs.toString()}`,
