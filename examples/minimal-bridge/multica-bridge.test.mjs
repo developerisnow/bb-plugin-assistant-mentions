@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createBrokerTokenLoader, createMulticaBridge } from "./multica-bridge.mjs";
 
-const WS_ID = "3a87c48d-4b83-4d97-af62-c76153561b7e";
+const WS_ID = "22222222-2222-4222-8222-222222222222";
 const ISSUE_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const PARENT_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const AGENT_UUID = "11111111-1111-4111-8111-111111111111";
@@ -20,6 +20,8 @@ test("multica-bridge sends pending dispatch with broker token, delivers reply ba
     },
   });
 
+  const sentAtIso = new Date(Date.now() - 30_000).toISOString();
+  const replyAtIso = new Date(Date.now() - 10_000).toISOString();
   let status = "pending";
   const mcPosts = [];
   const bbSent = [];
@@ -44,7 +46,7 @@ test("multica-bridge sends pending dispatch with broker token, delivers reply ba
         dispatches: status === "sent" ? [{
           id: "mcd_1", threadId: "thr_1", agentUuid: AGENT_UUID, agentName: "OMPi-1",
           issueId: ISSUE_ID, issueKey: "OPS-10", parentCommentId: PARENT_ID,
-          multicaCommentId: OUT_COMMENT_ID, sentAt: "2026-12-31T13:00:00Z",
+          multicaCommentId: OUT_COMMENT_ID, sentAt: sentAtIso,
         }] : [],
       }), { status: 200 });
     }
@@ -54,7 +56,7 @@ test("multica-bridge sends pending dispatch with broker token, delivers reply ba
       assert.ok(body.content.includes(`[@OMPi-1](mention://agent/${AGENT_UUID})`));
       assert.ok(body.content.includes("<!-- getbb-dispatch:mcd_1 -->"));
       mcPosts.push(body);
-      return new Response(JSON.stringify({ id: OUT_COMMENT_ID, issue_id: ISSUE_ID, parent_id: PARENT_ID, created_at: "2026-12-31T13:00:00Z" }), { status: 201 });
+      return new Response(JSON.stringify({ id: OUT_COMMENT_ID, issue_id: ISSUE_ID, parent_id: PARENT_ID, created_at: sentAtIso }), { status: 201 });
     }
     if (u.endsWith("/multica/dispatches/sent")) {
       status = "sent";
@@ -63,8 +65,8 @@ test("multica-bridge sends pending dispatch with broker token, delivers reply ba
     }
     if (u.includes(`/api/issues/${ISSUE_ID}/comments?thread=${PARENT_ID}`)) {
       return new Response(JSON.stringify([
-        { id: OUT_COMMENT_ID, author_type: "member", author_id: "m1", content: "hi <!-- getbb-dispatch:mcd_1 -->", created_at: "2026-12-31T13:00:00Z" },
-        { id: REPLY_COMMENT_ID, author_type: "agent", author_id: AGENT_UUID, content: "Backup verified OK.", created_at: "2026-12-31T13:00:12Z" },
+        { id: OUT_COMMENT_ID, author_type: "member", author_id: "m1", content: "hi <!-- getbb-dispatch:mcd_1 -->", created_at: sentAtIso },
+        { id: REPLY_COMMENT_ID, author_type: "agent", author_id: AGENT_UUID, content: "Backup verified OK.", created_at: replyAtIso },
       ]), { status: 200 });
     }
     if (u.endsWith("/multica/dispatches/reply")) {

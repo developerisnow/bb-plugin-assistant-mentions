@@ -73,7 +73,7 @@ test("multica validation: rejects root comments without parentCommentId UUID and
 
   // Raw plaintext tokens must be rejected; only broker:, file:, env: allowed
   assert.equal(parseMulticaTokenSource("pat_secret_123456").ok, false);
-  assert.equal(parseMulticaTokenSource("broker:multica-demo-pat").ok, true);
+  assert.equal(parseMulticaTokenSource("broker:demo-ws-pat").ok, true);
   assert.equal(parseMulticaTokenSource("file:/run/secrets/multica.token").ok, true);
   assert.equal(parseMulticaTokenSource("env:MULTICA_PAT").ok, true);
 
@@ -246,7 +246,7 @@ test("multica client enforces parentCommentId UUID, reads broker token without l
   const tokenSecret = "pat_super_secret_broker_999";
   let brokerCalls = 0;
   const resolver = createMulticaTokenResolver({
-    getSource: () => "broker:multica-demo-pat",
+    getSource: () => "broker:demo-ws-pat",
     readBroker: async () => {
       brokerCalls += 1;
       return tokenSecret;
@@ -367,6 +367,46 @@ test("named Multica routes show flat/thread/agent before sending, dispatch by ro
     assert.equal(dispatches[0].targetId, "route-video");
     assert.equal(dispatches[0].issueKey, "OPS-10");
     assert.equal(dispatches[0].agentSpecId, "ompi-1");
+
+    // 3. Model replies on thread.idle repeating @route-video or @OMPi-1 MUST NEVER trigger Multica
+    await host.harness.behavior.emitThreadEvent("thread.idle", {
+      thread: thr,
+      lastAssistantText: "Got it, forwarded to @route-video and @OMPi-1 — waiting for reply.",
+    });
+    const afterEcho = (await fetchJson(host, "GET", "/multica/dispatches")).data.dispatches as Array<Record<string, unknown>>;
+    assert.equal(afterEcho.length, 1);
+
+    // 4. Model reply on thread.idle repeating unknown @route-voice MUST NEVER emit a refusal notice
+    const noticeCountBefore = sentToGetbb.length;
+    await host.harness.behavior.emitThreadEvent("thread.idle", {
+      thread: thr,
+      lastAssistantText: "Echo @route-voice and @route-voice again",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sentToGetbb.length, noticeCountBefore);
+
+    // 5. Even on a fresh turn where user did NOT mention Multica, model reply on thread.idle NEVER triggers Multica
+    await hook(makeDispatchCtx(thr, "Please ask the video harness for status."));
+    await host.harness.behavior.emitThreadEvent("thread.idle", {
+      thread: { ...thr, updatedAt: new Date(Date.now() + 2_000).toISOString() },
+      lastAssistantText: "@route-video please report render status",
+    });
+    assert.equal(((await fetchJson(host, "GET", "/multica/dispatches")).data.dispatches as unknown[]).length, 1);
+
+    // 6. Non-human dispatches (initiator=agent, senderThreadId set, originPluginId set) and quoted mentions (> @route-video) NEVER trigger Multica
+    await hook({ ...makeDispatchCtx(thr, "@route-video from agent"), initiator: "agent" });
+    await hook({ ...makeDispatchCtx(thr, "@route-video from child thread"), senderThreadId: "thr_child_1" });
+    await hook({ ...makeDispatchCtx(thr, "@route-video from plugin"), originPluginId: "assistant-mentions" });
+    await hook(makeDispatchCtx(thr, "> @route-video quoted text only"));
+    assert.equal(((await fetchJson(host, "GET", "/multica/dispatches")).data.dispatches as unknown[]).length, 1);
+
+    // 7. Model handoff instructions: both resolve() and contributeInstructions() forbid premature "done"/"готово"
+    const resolvedRoute = await targetProv.resolve("route-video");
+    assert.ok(resolvedRoute.context.includes("готово") && resolvedRoute.context.includes("waiting for reply"));
+    const instrProvider = host.harness.inspection.registrations.instructionProvider;
+    assert.ok(instrProvider, "expected contributeInstructions provider registered");
+    const instr = instrProvider({ threadId: thr.id, projectId: "proj_1" });
+    assert.ok(instr && instr.includes("@route-video") && instr.includes("готово") && instr.includes("[From: <Agent>]"));
   } finally {
     await host.harness.lifecycle.dispose();
   }
