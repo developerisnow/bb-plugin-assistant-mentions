@@ -443,7 +443,7 @@ export function formatMulticaOutboundComment(p: {
     "",
     "---",
     `Source: ${authorLabel} · ${p.projectName} › ${p.threadTitle} · ${p.permalink}`,
-    `Reply directly in this Multica thread; do not trigger GetBB mentions back. [no-ping]`,
+    `Reply directly to this comment in this Multica thread (keep --parent on this comment); do not trigger GetBB mentions back. [no-ping]`,
     `<!-- getbb-dispatch:${p.dispatchId} -->`,
   ].join("\n");
 }
@@ -455,6 +455,14 @@ export function formatGetbbSentNotice(p: { agentName: string; issueKey: string; 
 export function formatGetbbReplyNotice(p: { agentName: string; text: string; replyUrl: string }): string {
   const clean = String(p.text ?? "").trim().slice(0, 14_000);
   return `[From: ${p.agentName}] ${clean}\n\n(Multica: ${p.replyUrl})`;
+}
+
+export function formatGetbbUnlinkedReplyNotice(p: {
+  agentName: string;
+  issueKey: string;
+  threadUrl: string;
+}): string {
+  return `[From: Multica] ${p.agentName} replied in ${p.issueKey} without linking to this request comment — not guessing. Check the thread: ${p.threadUrl} (still waiting for a direct reply). [no-ping]`;
 }
 
 export function formatTargetSelectionPrompt(targets: readonly MulticaTargetSpec[]): string {

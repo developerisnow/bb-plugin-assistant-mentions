@@ -288,18 +288,163 @@ test("multica client enforces parentCommentId UUID, reads broker token without l
     (err: Error) => !err.message.includes(tokenSecret) && err.message.includes("[REDACTED_MULTICA_TOKEN]"),
   );
 
-  // findAgentReplyAfter ignores outbound marker, ignores other authors, matches target agent reply
+  // findAgentReplyAfter matches ONLY direct reply with parent_id === afterCommentId, ignoring foreign comments
+  const reqId = "12345678-1234-4123-8123-1234567890ab";
+  const rootId = "99999999-9999-4999-8999-999999999999";
+  const otherCommentId = "88888888-8888-4888-8888-888888888888";
   const found = findAgentReplyAfter({
-    afterCommentId: "12345678-1234-4123-8123-1234567890ab",
+    afterCommentId: reqId,
+    threadRootId: rootId,
     afterCreatedAt: "2026-12-31T13:00:00Z",
     expectedAgentUuid: AGENT_OMPI.agentId,
     comments: [
-      { id: "12345678-1234-4123-8123-1234567890ab", author_type: "member", author_id: "u1", content: "hi <!-- getbb-dispatch:mcd_1 -->", created_at: "2026-12-31T13:00:00Z" },
-      { id: "22345678-1234-4123-8123-1234567890ab", author_type: "agent", author_id: AGENT_AGY.agentId, content: "wrong agent", created_at: "2026-12-31T13:00:05Z" },
-      { id: "32345678-1234-4123-8123-1234567890ab", author_type: "agent", author_id: AGENT_OMPI.agentId, content: "All checks passed.", created_at: "2026-12-31T13:00:10Z" },
+      { id: reqId, parent_id: rootId, author_type: "member", author_id: "u1", content: "hi <!-- getbb-dispatch:mcd_1 -->", created_at: "2026-12-31T13:00:00Z" },
+      { id: "22345678-1234-4123-8123-1234567890ab", parent_id: reqId, author_type: "agent", author_id: AGENT_AGY.agentId, content: "wrong agent", created_at: "2026-12-31T13:00:05Z" },
+      { id: "42345678-1234-4123-8123-1234567890ab", parent_id: otherCommentId, author_type: "agent", author_id: AGENT_OMPI.agentId, content: "Unrelated submission #24", created_at: "2026-12-31T13:00:07Z" },
+      { id: "32345678-1234-4123-8123-1234567890ab", parent_id: reqId, author_type: "agent", author_id: AGENT_OMPI.agentId, content: "All checks passed.", created_at: "2026-12-31T13:00:10Z" },
     ],
   });
-  assert.deepEqual(found, { id: "32345678-1234-4123-8123-1234567890ab", content: "All checks passed.", createdAt: "2026-12-31T13:00:10Z" });
+  assert.deepEqual(found, {
+    kind: "reply",
+    id: "32345678-1234-4123-8123-1234567890ab",
+    parentId: reqId,
+    content: "All checks passed.",
+    createdAt: "2026-12-31T13:00:10Z",
+  });
+});
+
+test("parent-bound reply matching: two requests + foreign submission in same thread deliver only own replies, unlinked reply gives thread link without closing wait", async () => {
+  const ROOT = TARGET_A.parentCommentId;
+  const OTHER = "77777777-7777-4777-8777-777777777777";
+  const REQ_1 = "11111111-1111-4111-8111-000000000001";
+  const REQ_2 = "11111111-1111-4111-8111-000000000002";
+  const FOREIGN = "22222222-2222-4222-8222-000000000024";
+  const UNLINKED = "33333333-3333-4333-8333-000000000099";
+  const REPLY_2 = "44444444-4444-4444-8444-000000000002";
+  const REPLY_1 = "44444444-4444-4444-8444-000000000001";
+
+  // Phase 1: only a foreign submission (replying to OTHER) arrives after REQ_1 & REQ_2 -> BOTH keep waiting (null)
+  const phase1 = [
+    { id: REQ_1, parent_id: ROOT, author_type: "member", author_id: "u1", content: "q1 <!-- getbb-dispatch:mcd_1 -->", created_at: "2026-12-31T13:53:01Z" },
+    { id: REQ_2, parent_id: ROOT, author_type: "member", author_id: "u1", content: "q2 <!-- getbb-dispatch:mcd_2 -->", created_at: "2026-12-31T13:53:05Z" },
+    { id: FOREIGN, parent_id: OTHER, author_type: "agent", author_id: AGENT_OMPI.agentId, content: "Unrelated video report #24", created_at: "2026-12-31T13:53:12Z" },
+  ];
+  assert.equal(findAgentReplyAfter({ comments: phase1, afterCommentId: REQ_1, threadRootId: ROOT, afterCreatedAt: "2026-12-31T13:53:01Z", expectedAgentUuid: AGENT_OMPI.agentId }), null);
+  assert.equal(findAgentReplyAfter({ comments: phase1, afterCommentId: REQ_2, threadRootId: ROOT, afterCreatedAt: "2026-12-31T13:53:05Z", expectedAgentUuid: AGENT_OMPI.agentId }), null);
+
+  // Phase 2: agent replies to thread root without linking to REQ_1 -> returns kind="unlinked" (never guesses content)
+  const phase2 = [
+    ...phase1,
+    { id: UNLINKED, parent_id: ROOT, author_type: "agent", author_id: AGENT_OMPI.agentId, content: "General thread update", created_at: "2026-12-31T13:53:20Z" },
+  ];
+  assert.deepEqual(
+    findAgentReplyAfter({ comments: phase2, afterCommentId: REQ_1, threadRootId: ROOT, afterCreatedAt: "2026-12-31T13:53:01Z", expectedAgentUuid: AGENT_OMPI.agentId }),
+    { kind: "unlinked", id: UNLINKED, createdAt: "2026-12-31T13:53:20Z" },
+  );
+
+  // Phase 3: direct reply for REQ_2 arrives BEFORE REQ_1 -> REQ_2 gets REPLY_2, REQ_1 still does NOT get REPLY_2
+  const phase3 = [
+    ...phase2,
+    { id: REPLY_2, parent_id: REQ_2, author_type: "agent", author_id: AGENT_OMPI.agentId, content: "Answer for dialog 2", created_at: "2026-12-31T13:53:30Z" },
+  ];
+  assert.equal(findAgentReplyAfter({ comments: phase3, afterCommentId: REQ_2, threadRootId: ROOT, afterCreatedAt: "2026-12-31T13:53:05Z", expectedAgentUuid: AGENT_OMPI.agentId })?.kind, "reply");
+  assert.equal(findAgentReplyAfter({ comments: phase3, afterCommentId: REQ_1, threadRootId: ROOT, afterCreatedAt: "2026-12-31T13:53:01Z", expectedAgentUuid: AGENT_OMPI.agentId })?.kind, "unlinked");
+
+  // Phase 4: late direct reply for REQ_1 arrives -> REQ_1 now gets REPLY_1 (direct match beats unlinked!)
+  const phase4 = [
+    ...phase3,
+    { id: REPLY_1, parent_id: REQ_1, author_type: "agent", author_id: AGENT_OMPI.agentId, content: "Answer for dialog 1", created_at: "2026-12-31T13:54:05Z" },
+  ];
+  assert.deepEqual(
+    findAgentReplyAfter({ comments: phase4, afterCommentId: REQ_1, threadRootId: ROOT, afterCreatedAt: "2026-12-31T13:53:01Z", expectedAgentUuid: AGENT_OMPI.agentId }),
+    { kind: "reply", id: REPLY_1, parentId: REQ_1, content: "Answer for dialog 1", createdAt: "2026-12-31T13:54:05Z" },
+  );
+
+  // Server HTTP contract: /unlinked posts thread link once while keeping status='sent'; /reply rejects mismatched replyParentId with 409
+  const sentNotices: string[] = [];
+  let seq = 1;
+  const thr = makeThread("thr_parent1");
+  const host = createFakePluginHost({
+    pluginId: "assistant-mentions",
+    appUrl: "https://bb.example.com",
+    settings: {
+      publicUrl: "https://bb.example.com",
+      assistants: "[]",
+      multicaEnabled: true,
+      multicaMode: "bridge",
+      multicaAgents: JSON.stringify([AGENT_OMPI]),
+      multicaTargets: JSON.stringify([{ ...TARGET_A, defaultAgentId: "ompi-1", aliases: ["ops-a"] }]),
+    },
+    sdk: {
+      projects: { list: async () => [{ id: "proj_1", name: "Demo" }] },
+      threads: {
+        get: async () => thr,
+        timeline: async () => ({ maxSeq: seq, rows: [] }),
+        queuedMessages: { list: async () => [] },
+        send: async (args: { input: Array<{ text?: string }> }) => {
+          sentNotices.push(args.input[0]?.text ?? "");
+          seq += 1;
+          return { ok: true, delivery: "sent", messageSequence: seq };
+        },
+      },
+    } as never,
+  });
+
+  try {
+    await plugin(host.bb);
+    const hook = host.harness.inspection.registrations.hooks["message.dispatch"]!;
+    await hook(makeDispatchCtx(thr, "@ops-a verify parent guard"));
+    const dId = ((await fetchJson(host, "GET", "/multica/dispatches")).data.dispatches as Array<Record<string, unknown>>)[0].id as string;
+    await fetchJson(host, "POST", "/multica/dispatches/sent", {
+      dispatchId: dId,
+      multicaCommentId: REQ_1,
+      multicaCommentUrl: `https://bb.example.com/demo/issues/OPS-10#comment-${REQ_1}`,
+    });
+
+    // Unlinked hint posts thread URL once and keeps status='sent'
+    const u1 = await fetchJson(host, "POST", "/multica/dispatches/unlinked", {
+      dispatchId: dId,
+      unlinkedCommentId: UNLINKED,
+      threadUrl: `https://bb.example.com/demo/issues/OPS-10#comment-${ROOT}`,
+    });
+    assert.equal(u1.status, 200);
+    assert.equal(u1.data.duplicate, false);
+    assert.equal((u1.data.dispatch as Record<string, unknown>).status, "sent");
+    assert.ok(sentNotices.at(-1)!.includes(`#comment-${ROOT}`) && sentNotices.at(-1)!.includes("without linking"));
+
+    // Duplicate unlinked call is idempotent
+    const u2 = await fetchJson(host, "POST", "/multica/dispatches/unlinked", {
+      dispatchId: dId,
+      unlinkedCommentId: UNLINKED,
+      threadUrl: `https://bb.example.com/demo/issues/OPS-10#comment-${ROOT}`,
+    });
+    assert.equal(u2.data.duplicate, true);
+
+    // Mismatched replyParentId rejected with 409, status stays 'sent'
+    const bad = await fetchJson(host, "POST", "/multica/dispatches/reply", {
+      dispatchId: dId,
+      replyCommentId: FOREIGN,
+      replyCommentUrl: `https://bb.example.com/demo/issues/OPS-10#comment-${FOREIGN}`,
+      replyParentId: OTHER,
+      text: "Foreign report",
+    });
+    assert.equal(bad.status, 409);
+    assert.equal(bad.data.error, "reply_parent_mismatch");
+
+    // Late valid reply with replyParentId === REQ_1 succeeds and transitions to 'replied'
+    const good = await fetchJson(host, "POST", "/multica/dispatches/reply", {
+      dispatchId: dId,
+      replyCommentId: REPLY_1,
+      replyCommentUrl: `https://bb.example.com/demo/issues/OPS-10#comment-${REPLY_1}`,
+      replyParentId: REQ_1,
+      text: "Real answer for dialog 1",
+    });
+    assert.equal(good.status, 200);
+    assert.equal((good.data.dispatch as Record<string, unknown>).status, "replied");
+    assert.ok(sentNotices.at(-1)!.includes("[From: OMPi-1] Real answer for dialog 1"));
+  } finally {
+    await host.harness.lifecycle.dispose();
+  }
 });
 
 test("named Multica routes show flat/thread/agent before sending, dispatch by route alias, and reject unknown routes clearly", async () => {

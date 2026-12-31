@@ -82,7 +82,7 @@ export function buildOutboundBody(d) {
     "",
     "---",
     `Source: ${authorLabel} · ${d.projectName} › ${d.threadTitle} · ${d.permalink}`,
-    "Reply directly in this Multica thread; do not trigger GetBB mentions back. [no-ping]",
+    "Reply directly to this comment in this Multica thread (keep --parent on this comment); do not trigger GetBB mentions back. [no-ping]",
     `<!-- getbb-dispatch:${d.id} -->`,
   ].join("\n");
 }
@@ -94,21 +94,46 @@ export function buildCommentUrl(webUrl, slug, issueKey, commentId) {
   return `${base}/${encodeURIComponent(cleanSlug)}/issues/${encodeURIComponent(issueKey)}#comment-${encodeURIComponent(commentId)}`;
 }
 
-export function findAgentReply(comments, afterCommentId, afterCreatedAt, expectedAgentUuid) {
+export function findAgentReply(comments, afterCommentId, afterCreatedAt, expectedAgentUuid, threadRootId = null) {
+  const reqId = String(afterCommentId ?? "").trim().toLowerCase();
+  if (!reqId) return null;
+  const rootId = String(threadRootId ?? "").trim().toLowerCase();
   const target = String(expectedAgentUuid ?? "").toLowerCase();
   const afterMs = afterCreatedAt ? Date.parse(afterCreatedAt) : NaN;
-  const sorted = [...(comments ?? [])].sort((a, b) => String(a.created_at ?? "").localeCompare(String(b.created_at ?? "")));
+  const sorted = [...(comments ?? [])].sort((a, b) => {
+    const cmp = String(a.created_at ?? "").localeCompare(String(b.created_at ?? ""));
+    return cmp !== 0 ? cmp : String(a.id ?? "").localeCompare(String(b.id ?? ""));
+  });
+
+  // Pass 1: strict direct reply whose parent_id equals this request comment's id.
+  for (const c of sorted) {
+    if (!c || c.deleted_at) continue;
+    const content = typeof c.content === "string" ? c.content : "";
+    if (!content.trim() || content.includes("<!-- getbb-dispatch:")) continue;
+    if (String(c.author_type ?? "").toLowerCase() !== "agent") continue;
+    if (String(c.author_id ?? "").toLowerCase() !== target) continue;
+    const parentId = String(c.parent_id ?? "").trim().toLowerCase();
+    if (parentId === reqId) {
+      return { kind: "reply", id: c.id, parentId, content: content.trim(), createdAt: c.created_at || new Date().toISOString() };
+    }
+  }
+
+  // Pass 2: unlinked reply directly on the thread root (or without parent_id) after our request.
+  // Replies whose parent_id is some other comment UUID are ignored completely (never close waiting).
   let seen = false;
   for (const c of sorted) {
     if (!c || c.deleted_at) continue;
-    if (c.id === afterCommentId) { seen = true; continue; }
+    if (String(c.id ?? "").trim().toLowerCase() === reqId) { seen = true; continue; }
     const content = typeof c.content === "string" ? c.content : "";
-    if (content.includes("<!-- getbb-dispatch:")) continue;
+    if (!content.trim() || content.includes("<!-- getbb-dispatch:")) continue;
     if (String(c.author_type ?? "").toLowerCase() !== "agent") continue;
     if (String(c.author_id ?? "").toLowerCase() !== target) continue;
     const cMs = c.created_at ? Date.parse(c.created_at) : NaN;
     if (!seen && !(Number.isFinite(afterMs) && Number.isFinite(cMs) && cMs > afterMs)) continue;
-    if (content.trim()) return { id: c.id, content: content.trim(), createdAt: c.created_at || new Date().toISOString() };
+    const parentId = String(c.parent_id ?? "").trim().toLowerCase();
+    if (!parentId || (rootId && parentId === rootId)) {
+      return { kind: "unlinked", id: c.id, createdAt: c.created_at || new Date().toISOString() };
+    }
   }
   return null;
 }
@@ -129,6 +154,7 @@ export function createMulticaBridge(config) {
   const log = config.logger ?? console;
   const maxAttempts = Math.max(1, Math.min(10, Number(config.maxAttempts ?? 3) || 3));
   const attempts = new Map();
+  const unlinkedNotified = new Set();
 
   async function bbJson(method, path, body) {
     const res = await fetchImpl(`${bbUrl}${API_PREFIX}${path}`, {
@@ -198,16 +224,33 @@ export function createMulticaBridge(config) {
       if (!d.issueId || !d.parentCommentId || !d.multicaCommentId) continue;
       if (d.sentAt && Date.now() - Date.parse(d.sentAt) > 30 * 60_000) continue;
       try {
-        const raw = await mcJson("GET", `/api/issues/${encodeURIComponent(d.issueId)}/comments?thread=${encodeURIComponent(d.parentCommentId)}&tail=30`);
+        const raw = await mcJson("GET", `/api/issues/${encodeURIComponent(d.issueId)}/comments?thread=${encodeURIComponent(d.parentCommentId)}&tail=50`);
         const comments = Array.isArray(raw) ? raw : Array.isArray(raw?.comments) ? raw.comments : [];
-        const reply = findAgentReply(comments, d.multicaCommentId, d.sentAt, d.agentUuid);
-        if (!reply) continue;
-        const replyUrl = buildCommentUrl(config.multicaWebUrl || multicaApiUrl, config.multicaWorkspaceSlug, d.issueKey, reply.id);
+        const match = findAgentReply(comments, d.multicaCommentId, d.sentAt, d.agentUuid, d.parentCommentId);
+        if (!match) continue;
+        if (match.kind === "unlinked") {
+          if (!d.unlinkedCommentId && !unlinkedNotified.has(d.id)) {
+            const threadUrl = buildCommentUrl(config.multicaWebUrl || multicaApiUrl, config.multicaWorkspaceSlug, d.issueKey, d.parentCommentId);
+            try {
+              await bbJson("POST", "/multica/dispatches/unlinked", {
+                dispatchId: d.id, unlinkedCommentId: match.id, threadUrl,
+              });
+              unlinkedNotified.add(d.id);
+              log.log(`[multica-bridge] unlinked reply hint posted dispatch=${d.id} comment=${match.id} thread=${d.threadId}`);
+            } catch (hintErr) {
+              if (!String(hintErr?.message || "").includes("HTTP 404")) throw hintErr;
+              unlinkedNotified.add(d.id);
+            }
+          }
+          continue;
+        }
+        const replyUrl = buildCommentUrl(config.multicaWebUrl || multicaApiUrl, config.multicaWorkspaceSlug, d.issueKey, match.id);
         await bbJson("POST", "/multica/dispatches/reply", {
-          dispatchId: d.id, replyCommentId: reply.id, replyCommentUrl: replyUrl, text: reply.content,
+          dispatchId: d.id, replyCommentId: match.id, replyCommentUrl: replyUrl, replyParentId: match.parentId, text: match.content,
         });
+        unlinkedNotified.delete(d.id);
         repliedCount++;
-        log.log(`[multica-bridge] reply delivered dispatch=${d.id} reply=${reply.id} thread=${d.threadId}`);
+        log.log(`[multica-bridge] reply delivered dispatch=${d.id} reply=${match.id} thread=${d.threadId}`);
       } catch (err) {
         const msg = redactSecret(redactSecret(err instanceof Error ? err.message : String(err), bbToken), tokenLoader.peek());
         log.error(`[multica-bridge] reply poll dispatch=${d.id} error=${msg}`);

@@ -9,6 +9,7 @@ import {
   formatForbiddenRouteNotice,
   formatGetbbReplyNotice,
   formatGetbbSentNotice,
+  formatGetbbUnlinkedReplyNotice,
   formatMulticaOutboundComment,
   formatTargetSelectionPrompt,
   UUID_RE,
@@ -230,29 +231,54 @@ export function registerMulticaProvider(opts: {
     if (d.sentAt && Date.now() - Date.parse(d.sentAt) > REPLY_WATCH_TTL_MS) return;
     try {
       const comments = await api.listThreadComments({ issueId: d.issueId, parentCommentId: d.parentCommentId });
-      const reply = findAgentReplyAfter({
+      const match = findAgentReplyAfter({
         comments,
         afterCommentId: d.multicaCommentId,
+        threadRootId: d.parentCommentId,
         afterCreatedAt: d.sentAt,
         expectedAgentUuid: d.agentUuid,
       });
-      if (!reply) return;
+      if (!match) return;
+      if (match.kind === "unlinked") {
+        const marked = store.markUnlinkedNoticed({ dispatchId: d.id, unlinkedCommentId: match.id });
+        if (marked.changed) {
+          const threadUrl = buildMulticaCommentUrl({
+            webUrl: cfg.webUrl || cfg.apiUrl,
+            workspaceSlug: cfg.workspaceSlug,
+            issueKey: d.issueKey || d.issueId,
+            commentId: d.parentCommentId,
+          });
+          const seq = await postThreadNotice(
+            d.threadId,
+            formatGetbbUnlinkedReplyNotice({
+              agentName: d.agentName,
+              issueKey: d.issueKey || "Multica",
+              threadUrl,
+            }),
+          );
+          if (seq !== null) {
+            db.prepare("UPDATE multica_dispatches SET unlinked_notice_seq = ? WHERE id = ?").run(seq, d.id);
+          }
+          bb.log.info(`multica unlinked reply hint posted dispatch=${d.id} comment=${match.id} thread=${d.threadId}`);
+        }
+        return;
+      }
       const replyUrl = buildMulticaCommentUrl({
         webUrl: cfg.webUrl || cfg.apiUrl,
         workspaceSlug: cfg.workspaceSlug,
         issueKey: d.issueKey || d.issueId,
-        commentId: reply.id,
+        commentId: match.id,
       });
-      const marked = store.markReplied({ dispatchId: d.id, replyCommentId: reply.id, replyCommentUrl: replyUrl });
+      const marked = store.markReplied({ dispatchId: d.id, replyCommentId: match.id, replyCommentUrl: replyUrl });
       if (marked.changed) {
         const seq = await postThreadNotice(
           d.threadId,
-          formatGetbbReplyNotice({ agentName: d.agentName, text: reply.content, replyUrl }),
+          formatGetbbReplyNotice({ agentName: d.agentName, text: match.content, replyUrl }),
         );
         if (seq !== null) {
           db.prepare("UPDATE multica_dispatches SET reply_seq = ? WHERE id = ?").run(seq, d.id);
         }
-        bb.log.info(`multica reply delivered dispatch=${d.id} reply=${reply.id} thread=${d.threadId}`);
+        bb.log.info(`multica reply delivered dispatch=${d.id} reply=${match.id} thread=${d.threadId}`);
       }
     } catch (err) {
       const msg = redactToken(err instanceof Error ? err.message : String(err), tokenResolver.peekCached());
@@ -457,6 +483,7 @@ export function registerMulticaProvider(opts: {
     dispatchId: z.string().min(1).max(64),
     replyCommentId: z.string().regex(UUID_RE),
     replyCommentUrl: z.string().min(1).max(500),
+    replyParentId: z.string().regex(UUID_RE).optional(),
     text: z.string().min(1).max(16_000),
   }).strict();
   bb.http.route("POST", "/multica/dispatches/reply", async (c) => {
@@ -464,6 +491,13 @@ export function registerMulticaProvider(opts: {
     if (!parsed.success) return c.json({ ok: false, error: parsed.error.issues[0]?.message || "invalid body" }, 400);
     const existing = store.getDispatch(parsed.data.dispatchId);
     if (!existing) return c.json({ ok: false, error: "dispatch_not_found" }, 404);
+    if (
+      parsed.data.replyParentId &&
+      existing.multicaCommentId &&
+      parsed.data.replyParentId.toLowerCase() !== existing.multicaCommentId.toLowerCase()
+    ) {
+      return c.json({ ok: false, error: "reply_parent_mismatch" }, 409);
+    }
     const res = store.markReplied(parsed.data);
     let replySeq: number | null = res.dispatch?.replySeq ?? null;
     if (res.changed && res.dispatch) {
@@ -480,6 +514,37 @@ export function registerMulticaProvider(opts: {
       }
     }
     return c.json({ ok: true, duplicate: !res.changed, replySeq, dispatch: store.getDispatch(parsed.data.dispatchId) });
+  }, { auth: "token" });
+
+  const unlinkedSchema = z.object({
+    dispatchId: z.string().min(1).max(64),
+    unlinkedCommentId: z.string().regex(UUID_RE),
+    threadUrl: z.string().min(1).max(500),
+  }).strict();
+  bb.http.route("POST", "/multica/dispatches/unlinked", async (c) => {
+    const parsed = unlinkedSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ ok: false, error: parsed.error.issues[0]?.message || "invalid body" }, 400);
+    const existing = store.getDispatch(parsed.data.dispatchId);
+    if (!existing) return c.json({ ok: false, error: "dispatch_not_found" }, 404);
+    const res = store.markUnlinkedNoticed({
+      dispatchId: parsed.data.dispatchId,
+      unlinkedCommentId: parsed.data.unlinkedCommentId,
+    });
+    let unlinkedNoticeSeq: number | null = res.dispatch?.unlinkedNoticeSeq ?? null;
+    if (res.changed && res.dispatch) {
+      unlinkedNoticeSeq = await postThreadNotice(
+        res.dispatch.threadId,
+        formatGetbbUnlinkedReplyNotice({
+          agentName: res.dispatch.agentName,
+          issueKey: res.dispatch.issueKey || "Multica",
+          threadUrl: parsed.data.threadUrl,
+        }),
+      );
+      if (unlinkedNoticeSeq !== null) {
+        db.prepare("UPDATE multica_dispatches SET unlinked_notice_seq = ? WHERE id = ?").run(unlinkedNoticeSeq, res.dispatch.id);
+      }
+    }
+    return c.json({ ok: true, duplicate: !res.changed, unlinkedNoticeSeq, dispatch: store.getDispatch(parsed.data.dispatchId) });
   }, { auth: "token" });
 
   const failSchema = z.object({ dispatchId: z.string().min(1).max(64), error: z.string().min(1).max(500) }).strict();

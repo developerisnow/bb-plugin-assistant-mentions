@@ -27,10 +27,10 @@
 Отправьте своему агенту в GetBB **одно сообщение**:
 
 ```text
-Установи плагин командой bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.7.2 --yes, открой его скилл assistant-mentions-setup (путь есть в bb plugin list --json) и проведи меня до первого ответа ассистента в этом треде.
+Установи плагин командой bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.7.3 --yes, открой его скилл assistant-mentions-setup (путь есть в bb plugin list --json) и проведи меня до первого ответа ассистента в этом треде.
 ```
 
-Агент поставит плагин по тегу `v0.7.2`, задаст **один вопрос** (кого звать — по умолчанию второй уже установленный локальный CLI), настроит плагин (не затирая `publicUrl`, `mentionLabel` и других ассистентов), запустит локальный мост как службу (`systemd --user` / `launchd`), проверит живой ответ `[From: ...]` в треде и выдаст команды остановки и удаления.
+Агент поставит плагин по тегу `v0.7.3`, задаст **один вопрос** (кого звать — по умолчанию второй уже установленный локальный CLI), настроит плагин (не затирая `publicUrl`, `mentionLabel` и других ассистентов), запустит локальный мост как службу (`systemd --user` / `launchd`), проверит живой ответ `[From: ...]` в треде и выдаст команды остановки и удаления.
 
 Для внешних ассистентов по HTTP API (**Duet**, а также свой мост для **Dots** / **Grok**) добавьте запись в `assistants` и подключайтесь к `/api/v1/plugins/assistant-mentions/http/claims`, `/thread` и `POST /reply` с заголовком `x-bb-plugin-token` (короткие рецепты — в [корневом README](../../README.md)).
 

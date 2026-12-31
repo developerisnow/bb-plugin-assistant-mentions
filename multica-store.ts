@@ -45,6 +45,8 @@ export const MULTICA_MIGRATIONS: readonly string[] = [
     )`,
   `CREATE INDEX IF NOT EXISTS idx_multica_dispatches_status ON multica_dispatches(status, created_at, id)`,
   `CREATE INDEX IF NOT EXISTS idx_multica_dispatches_thread ON multica_dispatches(thread_id, created_at, id)`,
+  `ALTER TABLE multica_dispatches ADD COLUMN unlinked_comment_id TEXT`,
+  `ALTER TABLE multica_dispatches ADD COLUMN unlinked_notice_seq INTEGER`,
 ];
 
 export class MulticaAccessError extends Error {
@@ -92,6 +94,8 @@ export interface MulticaDispatchRow {
   reply_comment_id: string | null;
   reply_comment_url: string | null;
   reply_seq: number | null;
+  unlinked_comment_id: string | null;
+  unlinked_notice_seq: number | null;
   error_message: string | null;
   created_at: string;
   sent_at: string | null;
@@ -121,6 +125,8 @@ export interface MulticaDispatchDto {
   replyCommentId: string | null;
   replyCommentUrl: string | null;
   replySeq: number | null;
+  unlinkedCommentId: string | null;
+  unlinkedNoticeSeq: number | null;
   errorMessage: string | null;
   createdAt: string;
   sentAt: string | null;
@@ -151,6 +157,8 @@ export function toDispatchDto(r: MulticaDispatchRow): MulticaDispatchDto {
     replyCommentId: r.reply_comment_id,
     replyCommentUrl: r.reply_comment_url,
     replySeq: r.reply_seq,
+    unlinkedCommentId: r.unlinked_comment_id ?? null,
+    unlinkedNoticeSeq: r.unlinked_notice_seq ?? null,
     errorMessage: r.error_message,
     createdAt: r.created_at,
     sentAt: r.sent_at,
@@ -388,6 +396,22 @@ export function createMulticaStore(db: ReturnType<BbPluginApi["storage"]["databa
     return { changed: res.changes > 0, dispatch: getDispatch(p.dispatchId) };
   }
 
+  function markUnlinkedNoticed(p: {
+    dispatchId: string;
+    unlinkedCommentId: string;
+    unlinkedNoticeSeq?: number | null;
+  }): { changed: boolean; dispatch: MulticaDispatchDto | null } {
+    // Non-closing hint: keeps status = 'sent' so a later direct reply (parent_id === multica_comment_id) still delivers.
+    const res = db
+      .prepare(
+        `UPDATE multica_dispatches
+         SET unlinked_comment_id = ?, unlinked_notice_seq = ?
+         WHERE id = ? AND status = 'sent' AND unlinked_comment_id IS NULL`,
+      )
+      .run(p.unlinkedCommentId, p.unlinkedNoticeSeq ?? null, p.dispatchId);
+    return { changed: res.changes > 0, dispatch: getDispatch(p.dispatchId) };
+  }
+
   function markFailed(dispatchId: string, errorMessage: string): { changed: boolean; dispatch: MulticaDispatchDto | null } {
     const res = db
       .prepare(
@@ -422,6 +446,7 @@ export function createMulticaStore(db: ReturnType<BbPluginApi["storage"]["databa
     getDispatch,
     markSent,
     markReplied,
+    markUnlinkedNoticed,
     markFailed,
     hasAwaitingTarget,
     counts,
