@@ -735,3 +735,50 @@ test("in-place upgrade from v0.5.0 SQLite schema (migrations 0..4) preserves exi
     throw err;
   }
 });
+
+test("composer @ autocomplete searches by section label, description, name, and aliases", async () => {
+  const host = createFakePluginHost({
+    pluginId: "assistant-mentions",
+    appUrl: "https://bb.example.com",
+    settings: {
+      publicUrl: "https://bb.example.com",
+      mentionLabel: "External Assistants",
+      assistants: JSON.stringify([
+        { id: "claude-code", name: "Claude Code", description: "Local Claude Code CLI bridge", aliases: ["Claude Code", "Claude"] },
+        { id: "codex", name: "Codex", description: "Local Codex CLI bridge", aliases: ["Codex"] },
+        { id: "duet", name: "Duet", description: "External assistant via HTTP bridge", aliases: ["Duet"] },
+        { id: "dots", name: "Dots", description: "External assistant via HTTP bridge", aliases: ["Dots"] },
+        { id: "grok", name: "Grok", description: "External assistant via HTTP bridge", aliases: ["Grok", "GrokBot"] },
+      ]),
+    },
+    sdk: {
+      projects: { list: async () => [] },
+      threads: {
+        get: async () => makeThreadResponse({ id: "thr_s" }),
+        timeline: async () => ({ maxSeq: 0, rows: [] }),
+        queuedMessages: { list: async () => [] },
+        send: async () => ({ ok: true, delivery: "sent", messageSequence: 1 }),
+      },
+    } as never,
+  });
+  try {
+    await plugin(host.bb);
+    const provider = host.harness.inspection.registrations.mentionProviders.find((p) => p.id === "assistant");
+    assert.ok(provider, "mention provider must be registered");
+    const ctx = (query: string) => ({
+      query,
+      trigger: "@" as const,
+      projectId: "proj_1",
+      threadId: "thr_s",
+      experimental_signal: new AbortController().signal,
+    });
+    const allByLabel = await provider.search(ctx("assistant"));
+    assert.equal(allByLabel.length, 5, "@assistant should list all 5 configured assistants");
+    const httpOnly = await provider.search(ctx("http"));
+    assert.deepEqual(httpOnly.map((i) => i.id).sort(), ["dots", "duet", "grok"]);
+    const single = await provider.search(ctx("grokbot"));
+    assert.deepEqual(single.map((i) => i.id), ["grok"]);
+  } finally {
+    await host.harness.lifecycle.dispose();
+  }
+});

@@ -1,15 +1,26 @@
 # `bb-plugin-assistant-mentions`
 
-> **[Быстрый старт на русском (1 страница с картинкой)](./docs/ru/quickstart.md)**
+> **[Быстрый старт на русском (1 страница со скриншотами)](./docs/ru/quickstart.md)**
 
 ## Быстрый старт (RU)
 
-**Зачем это:** зовите второго AI-ассистента (`@Claude`, `@Codex` или свой бот) прямо в треде [GetBB](https://github.com/get-bb/bb) — ответ приходит в тот же тред без копипаста и без бесконечных эхо-петель.
+**Зачем это:** зовите внешних AI-ассистентов (**Claude Code, Codex, Duet, Dots, Grok** или своего бота) через `@` прямо в треде [GetBB](https://github.com/get-bb/bb) — ответ приходит в тот же тред без копипаста и без бесконечных эхо-петель.
 
-**Установка одним сообщением** — просто отправьте это своему агенту в GetBB:
+### Кого можно подключить
+
+| Ассистент | Как подключается | Статус |
+|---|---|---|
+| **Claude Code** | Встроенный локальный CLI-мост (`assistant-mentions-setup` / `service.mjs --agent claude`, `claude -p --tools ""`) | **Проверено** (живой ответ в треде, macOS) |
+| **Codex** | Встроенный локальный CLI-мост (`assistant-mentions-setup` / `service.mjs --agent codex`, `codex exec -s read-only`) | **Проверено** (живой ответ в треде, Linux и macOS) |
+| **Duet** | Внешний HTTP-мост: опрос `GET /claims` → `GET /thread` → `POST /reply` с токеном `x-bb-plugin-token` | **Проверено** (живой ответ в треде через внешний HTTP-мост) |
+| **Dots** | Внешний HTTP-мост через HTTP API плагина (`GET /claims` → `POST /reply`) или `BRIDGE_WEBHOOK_URL` | Через HTTP API, **не проверено нами** |
+| **Grok** | Внешний HTTP-мост через HTTP API плагина, `BRIDGE_WEBHOOK_URL` или `BRIDGE_AGENT=command` | Через HTTP API, **не проверено нами** |
+| **Свой бот / webhook** | `BRIDGE_WEBHOOK_URL` (`POST` JSON → `{ "text": "..." }`) или прямой HTTP API плагина | **Проверено** (автотесты и чистый демо-стенд) |
+
+**Установка одним сообщением** (для локальных `Claude Code` или `Codex`) — просто отправьте это своему агенту в GetBB:
 
 ```text
-Установи плагин командой bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.6.0 --yes, открой его скилл assistant-mentions-setup (путь есть в bb plugin list --json) и проведи меня до первого ответа ассистента в этом треде.
+Установи плагин командой bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.6.1 --yes, открой его скилл assistant-mentions-setup (путь есть в bb plugin list --json) и проведи меня до первого ответа ассистента в этом треде.
 ```
 
 **Что увидишь:** агент задаст один вопрос (кого звать — по умолчанию второй уже установленный локальный CLI `claude` или `codex`), сам настроит плагин, поднимет локальный мост как службу, позовёт ассистента в этом треде и покажет его первый ответ `[From: ...]`, а в конце даст команды остановки и удаления в одну строку.
@@ -25,12 +36,23 @@
 
 ## One-Message Quickstart (EN)
 
-**Why:** `@mention` a second AI assistant (`@Claude`, `@Codex`, or a custom bot) right inside a [GetBB](https://github.com/get-bb/bb) thread — and get its reply in the exact same thread without copy-pasting or infinite echo loops.
+**Why:** `@mention` external AI assistants (**Claude Code, Codex, Duet, Dots, Grok**, or your own bot) right inside a [GetBB](https://github.com/get-bb/bb) thread — and get their replies in the exact same thread without copy-pasting or infinite echo loops.
 
-**Send this one message to your GetBB agent:**
+### Supported Assistants
+
+| Assistant | How it connects | Status |
+|---|---|---|
+| **Claude Code** | Built-in local CLI bridge (`assistant-mentions-setup` / `service.mjs --agent claude`, `claude -p --tools ""`) | **Verified** (live thread reply, macOS) |
+| **Codex** | Built-in local CLI bridge (`assistant-mentions-setup` / `service.mjs --agent codex`, `codex exec -s read-only`) | **Verified** (live thread reply, Linux & macOS) |
+| **Duet** | External HTTP bridge polling `GET /claims` → `GET /thread` → `POST /reply` with `x-bb-plugin-token` | **Verified** (live thread reply via custom HTTP bridge) |
+| **Dots** | External HTTP bridge via the plugin HTTP API (`GET /claims` → `POST /reply`) or `BRIDGE_WEBHOOK_URL` | Via HTTP API, **not verified by us** |
+| **Grok** | External HTTP bridge via the plugin HTTP API, `BRIDGE_WEBHOOK_URL`, or `BRIDGE_AGENT=command` | Via HTTP API, **not verified by us** |
+| **Custom bot / webhook** | `BRIDGE_WEBHOOK_URL` (`POST` claim JSON → `{ "text": "..." }`) or direct HTTP API | **Verified** (unit tests & clean demo stand) |
+
+**Send this one message to your GetBB agent** (for local `Claude Code` or `Codex`):
 
 ```text
-Install the plugin with bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.6.0 --yes, open its assistant-mentions-setup skill (path is in bb plugin list --json), and walk me through to the first assistant reply in this thread.
+Install the plugin with bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.6.1 --yes, open its assistant-mentions-setup skill (path is in bb plugin list --json), and walk me through to the first assistant reply in this thread.
 ```
 
 **What you will see:** your agent asks one question (who to summon — defaulting to your other locally installed CLI, `claude` or `codex`), configures the plugin without overwriting existing `publicUrl`/`mentionLabel`, starts the localhost-only bridge as a background service (`systemd --user` on Linux / `launchd` on macOS), runs a live mention check right in the thread until `[From: ...]` lands, and prints 1-command stop/start/uninstall instructions.
@@ -44,19 +66,77 @@ Install the plugin with bb plugin install git:https://github.com/developerisnow/
 
 ---
 
+## Screenshots
+
+![Composer @ autocomplete showing Claude Code, Codex, Duet, Dots, and Grok](./screenshots/mention-autocomplete.png)
+
+![Two different assistants (Codex and Duet) replying in the same GetBB thread](./screenshots/thread-reply.png)
+
+> **Demo note:** These screenshots were captured on a clean local GetBB stand with scripted thread responses to illustrate the 5-assistant `@` menu and two different assistants (`Codex` + `Duet`) replying in one thread via real plugin claims and `POST /reply` (zero echo loops).
+
+---
+
+## Short Recipes (Verified Connection Methods)
+
+### 1. Local `Claude Code` CLI (Verified)
+
+Register the assistant (preserving existing entries) and install the background bridge service:
+
+```bash
+bb plugin config assistant-mentions set assistants '[
+  {"id":"claude","name":"Claude Code","description":"Local Claude Code CLI bridge","aliases":["Claude Code","Claude"],"replyHeader":"[From: Claude Code]"}
+]'
+bb plugin reload assistant-mentions
+node "<PLUGIN_ROOT>/examples/minimal-bridge/service.mjs" install --assistant claude --agent claude --bb-url http://127.0.0.1:38886
+```
+
+### 2. Local `Codex` CLI (Verified)
+
+```bash
+bb plugin config assistant-mentions set assistants '[
+  {"id":"codex","name":"Codex","description":"Local Codex CLI bridge","aliases":["Codex"],"replyHeader":"[From: Codex]"}
+]'
+bb plugin reload assistant-mentions
+node "<PLUGIN_ROOT>/examples/minimal-bridge/service.mjs" install --assistant codex --agent codex --bb-url http://127.0.0.1:38886
+```
+
+### 3. External Assistant via HTTP API — e.g. `Duet` (Verified) or Custom Bridge for `Dots` / `Grok`
+
+Register any external assistant in `assistants` JSON (for example `duet`, `dots`, `grok`), reload, and connect your relay over the plugin HTTP API using `x-bb-plugin-token` (`bb plugin token assistant-mentions`):
+
+```bash
+TOKEN="$(bb plugin token assistant-mentions)"
+# 1. Poll new claims for your assistant
+curl -sS -H "x-bb-plugin-token: $TOKEN" \
+  "http://127.0.0.1:38886/api/v1/plugins/assistant-mentions/http/claims?recipient=duet&limit=20"
+# 2. Read recent thread context
+curl -sS -H "x-bb-plugin-token: $TOKEN" \
+  "http://127.0.0.1:38886/api/v1/plugins/assistant-mentions/http/thread?id=<THREAD_ID>&limit=20"
+# 3. Post the assistant's reply back into the exact same thread
+curl -sS -X POST -H "x-bb-plugin-token: $TOKEN" -H "content-type: application/json" \
+  -d '{"threadId":"<THREAD_ID>","assistant":"duet","claimId":"<CLAIM_ID>","text":"Your reply here"}' \
+  "http://127.0.0.1:38886/api/v1/plugins/assistant-mentions/http/reply"
+```
+
+### 4. Custom HTTP Webhook (Verified)
+
+If your bot already exposes an HTTP endpoint accepting `{ claim, thread, messages }` and returning `{ "text": "..." }`, reuse the built-in bridge with zero extra polling code:
+
+```bash
+export BB_URL="http://127.0.0.1:38886"
+export BB_PLUGIN_TOKEN_FILE="$HOME/.bb-assistant-mentions/duet.token"
+export ASSISTANT_ID="duet"
+export BRIDGE_WEBHOOK_URL="http://127.0.0.1:8080/reply"
+node "<PLUGIN_ROOT>/examples/minimal-bridge/bridge.mjs"
+```
+
+---
+
 ## Overview & Technical Reference
 
 - **Server-only GetBB plugin:** zero GetBB core edits, zero frontend bundle build step.
 - **Transport-agnostic:** ships with a localhost-only local CLI bridge (`claude` / `codex` / custom command / webhook) and a token-authenticated HTTP API.
 - **Loop-safe by design:** ignores code blocks, blockquotes, `[no-ping]`, and leading author headers while still letting one assistant hand off to another.
-
-## Screenshots
-
-![Composer @ autocomplete for external assistants](./screenshots/mention-autocomplete.png)
-
-![External assistant reply delivered in the same thread](./screenshots/thread-reply.png)
-
-> **Demo note:** These screenshots show a local demo thread with scripted agent and reviewer replies to illustrate the mention-to-reply workflow — not a live test run against a production codebase.
 
 ## Architecture
 
@@ -66,7 +146,7 @@ flowchart LR
   Plugin["assistant-mentions\n(GetBB Server Plugin)"]
   DB[("Plugin SQLite\nclaims table")]
   Bridge["External Bridge\n(examples/minimal-bridge or yours)"]
-  Ext["External Assistant\n(LLM / custom bot / chat relay)"]
+  Ext["External Assistant\n(Claude Code / Codex / Duet / Dots / Grok / custom bot)"]
 
   User -- "@alias or composer chip" --> Plugin
   Plugin -- "INSERT OR IGNORE claim\n(+ #msg=seq permalink)" --> DB
@@ -78,11 +158,9 @@ flowchart LR
   Plugin -- "bb.sdk.threads.send +\nmark replied_at" --> User
 ```
 
-## 5-Minute Quickstart
+## Manual Setup from Source
 
 **Prerequisites:** a running GetBB server (`bb >= 0.51`) and Node.js 22+.
-
-### 1. Clone and install the plugin
 
 ```bash
 git clone https://github.com/developerisnow/bb-plugin-assistant-mentions.git
@@ -90,69 +168,19 @@ cd bb-plugin-assistant-mentions
 bb plugin install . --yes
 ```
 
-### 2. Configure an external assistant
-
-Plugin defaults ship empty (`assistants: []`). Register your first assistant via `bb plugin config`:
-
-```bash
-bb plugin config assistant-mentions set publicUrl "http://127.0.0.1:38886"
-bb plugin config assistant-mentions set mentionLabel "External Assistants"
-bb plugin config assistant-mentions set assistants '[
-  {
-    "id": "reviewer",
-    "name": "External-Reviewer",
-    "description": "External review assistant",
-    "aliases": ["External-Reviewer", "Reviewer"],
-    "replyHeader": "[From: Reviewer]"
-  }
-]'
-bb plugin reload assistant-mentions
-```
-
-Verify the plugin is active:
-
-```bash
-bb assistant-mentions assistants
-```
-
-### 3. Start the minimal example bridge
-
-Print your per-plugin HTTP token and start the zero-dependency example bridge:
-
-```bash
-export BB_URL="http://127.0.0.1:38886"
-export BB_PLUGIN_TOKEN="$(bb plugin token assistant-mentions)"
-export ASSISTANT_ID="reviewer"
-
-node examples/minimal-bridge/bridge.mjs
-```
-
-> Want to plug in your own LLM or bot responder? The included example bridge optionally forwards each claim to `BRIDGE_WEBHOOK_URL=http://127.0.0.1:8080/reply` (POSTs claim JSON, expects `{ "text": "..." }`). See [`examples/minimal-bridge/README.md`](./examples/minimal-bridge/README.md).
-
-### 4. Mention the assistant in GetBB
-
-1. Open any thread in GetBB.
-2. Type `@Rev` in the composer — pick **External-Reviewer** from the `@` autocomplete menu (or type `@External-Reviewer` in plain text, or have a coding agent write `@External-Reviewer` in its reply).
-3. Within ~2 seconds, the bridge picks up the claim via `GET /claims`, reads the thread via `GET /thread`, and posts a `[From: Reviewer] ...` reply directly into the same thread via `POST /reply`.
-4. Confirm zero echo loops:
-
-```bash
-bb assistant-mentions list --json
-```
-
-The claim now has `repliedAt` and `replySeq` populated, and the assistant's own reply did not create a new echo claim.
+Configure `publicUrl`, `mentionLabel`, and `assistants` via `bb plugin config assistant-mentions set ...`, run `bb plugin reload assistant-mentions`, and verify with `bb assistant-mentions assistants`. See [`examples/minimal-bridge/README.md`](./examples/minimal-bridge/README.md) for all bridge options.
 
 ## What It Does (and Intentionally Does Not Do)
 
 **Included:**
-- Composer `@` autocomplete menu (`bb.ui.registerMentionProvider`) backed by plugin settings.
+- Composer `@` autocomplete menu (`bb.ui.registerMentionProvider`) matching assistant `id`, `name`, `aliases`, `description`, and `mentionLabel` (type `@assistant` to browse all configured assistants).
 - Dual mention capture: coding-agent outputs (`thread.idle` with `#msg=<seq>` permalink) and human/dispatched messages (`message.dispatch`, strictly fail-open `{ action: "proceed" }`).
 - Durable, deduplicated SQLite claims (`INSERT OR IGNORE`) with `repliedAt` and `replySeq` tracking.
 - Anti-loop protection: ignores fenced code blocks, inline code, `>` blockquotes, `[no-ping]` / `[no-relay]`, and leading self-echo headers (`[from:<id>]`, `[reply:<id>]`, `[by:<id>]`, localized `[от <name/alias>]`, or custom `replyHeader`).
-- Cross-assistant handoff: `[From: Reviewer] Checked @External-Reviewer, handing off to @Ops` suppresses self-echo for `reviewer` while still creating a claim for `ops`.
+- Cross-assistant handoff: `[From: Codex] Checked @Codex item, handing off to @Duet` suppresses self-echo for `codex` while still creating a claim for `duet`.
 - Token-authenticated HTTP API (`x-bb-plugin-token`) and CLI commands (`assistants`, `list`, `check`).
-- Bundled agent skill (`skills/assistant-mentions/SKILL.md`) documenting the mention and anti-loop contract.
-- Minimal zero-dependency bridge example (`examples/minimal-bridge/`).
+- Bundled agent skills (`skills/assistant-mentions/SKILL.md` and `skills/assistant-mentions-setup/SKILL.md`).
+- Minimal zero-dependency bridge and local service manager (`examples/minimal-bridge/`).
 
 **Intentionally out of scope:**
 - Outbound push webhooks or chat-app transports (Slack, Telegram, Discord, email) — keep your transport in an external bridge/relay.

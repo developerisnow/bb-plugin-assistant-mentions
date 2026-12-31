@@ -13,7 +13,7 @@ import {
   findMatchingAssistantSeq,
 } from "./reconcile.ts";
 
-const PLUGIN_VERSION = "0.6.0";
+const PLUGIN_VERSION = "0.6.1";
 const THREAD_ID_RE = /^thr_[a-z0-9]+$/i;
 const CLAIM_ID_RE = /^clm_[a-z0-9_]+$/i;
 const MAX_MSG_CHARS = 8_000;
@@ -211,15 +211,9 @@ export default async function plugin(bb: BbPluginApi) {
     triggers: ["@"],
     search({ query }) {
       const q = query.trim().toLowerCase();
+      const labelHit = Boolean(q) && currentMentionLabel.toLowerCase().includes(q);
       return currentAssistants
-        .filter((a) => {
-          if (!q) return true;
-          return (
-            a.id.includes(q) ||
-            a.name.toLowerCase().includes(q) ||
-            a.aliases.some((alias) => alias.toLowerCase().includes(q))
-          );
-        })
+        .filter((a) => !q || labelHit || a.id.includes(q) || a.name.toLowerCase().includes(q) || a.description.toLowerCase().includes(q) || a.aliases.some((x) => x.toLowerCase().includes(q)))
         .map((a) => ({
           id: a.id,
           title: a.name,
