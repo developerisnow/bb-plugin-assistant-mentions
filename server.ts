@@ -2,6 +2,10 @@ import { createHash, randomBytes } from "node:crypto";
 import { experimental_BbHttpError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { registerAssistantMentionsCli, toDto, type ClaimRow } from "./cli.ts";
+import { registerMulticaProvider } from "./multica-provider.ts";
+import { DEFAULT_MULTICA_CONFIG, MULTICA_SETTINGS_DESCRIPTORS, parseMulticaConfig } from "./multica-settings.ts";
+import { MULTICA_MIGRATIONS } from "./multica-store.ts";
+import type { MulticaConfig } from "./multica-types.ts";
 import {
   DEFAULT_ASSISTANTS, DEFAULT_ASSISTANTS_JSON, DEFAULT_MENTION_LABEL,
   buildSnippet, buildThreadPermalink, extractMentions, extractUserDispatchText,
@@ -13,7 +17,7 @@ import {
   findMatchingAssistantSeq,
 } from "./reconcile.ts";
 
-const PLUGIN_VERSION = "0.6.1";
+const PLUGIN_VERSION = "0.7.0";
 const THREAD_ID_RE = /^thr_[a-z0-9]+$/i;
 const CLAIM_ID_RE = /^clm_[a-z0-9_]+$/i;
 const MAX_MSG_CHARS = 8_000;
@@ -70,35 +74,34 @@ export default async function plugin(bb: BbPluginApi) {
       default: DEFAULT_ASSISTANTS_JSON,
       experimental_schema: z.string().superRefine((val, ctx) => {
         const res = parseAssistantsJson(val);
-        if (!res.ok) {
-          ctx.addIssue({ code: "custom", message: res.error });
-        }
+        if (!res.ok) ctx.addIssue({ code: "custom", message: res.error });
       }),
     },
+    ...MULTICA_SETTINGS_DESCRIPTORS,
   });
 
   const db = bb.storage.database();
-  bb.storage.migrate(db, [...PLUGIN_MIGRATIONS]);
+  bb.storage.migrate(db, [...PLUGIN_MIGRATIONS, ...MULTICA_MIGRATIONS]);
   const reconciler = createPendingReplyReconciler(bb, db);
 
   let currentPublicUrl = bb.server.experimental_appUrl ?? "";
   let currentMentionLabel = DEFAULT_MENTION_LABEL;
   let currentAssistants: AssistantSpec[] = DEFAULT_ASSISTANTS;
+  let currentMultica: MulticaConfig = { ...DEFAULT_MULTICA_CONFIG };
 
-  const applySettings = (vals: { publicUrl: string; mentionLabel?: string; assistants: string }) => {
-    currentPublicUrl = (vals.publicUrl || bb.server.experimental_appUrl || "").trim();
-    const label = typeof vals.mentionLabel === "string" ? vals.mentionLabel.trim() : "";
-    currentMentionLabel = label || DEFAULT_MENTION_LABEL;
-    const parsed = parseAssistantsJson(vals.assistants);
-    if (parsed.ok) {
-      currentAssistants = parsed.assistants;
-    } else {
-      bb.log.warn(`Invalid assistants setting; keeping previous registry: ${parsed.error}`);
-    }
+  const applySettings = (vals: Record<string, unknown>) => {
+    const str = (k: string, fb = "") => (typeof vals[k] === "string" ? String(vals[k]).trim() : fb);
+    currentPublicUrl = str("publicUrl") || (bb.server.experimental_appUrl ?? "").trim();
+    currentMentionLabel = str("mentionLabel") || DEFAULT_MENTION_LABEL;
+    const parsed = parseAssistantsJson(str("assistants", "[]"));
+    if (parsed.ok) currentAssistants = parsed.assistants;
+    else bb.log.warn(`Invalid assistants setting; keeping previous registry: ${parsed.error}`);
+    currentMultica = parseMulticaConfig(vals, currentMultica);
   };
 
   applySettings(await settings.get());
   settings.onChange((next) => applySettings(next));
+  const multica = registerMulticaProvider({ bb, db, getConfig: () => currentMultica });
 
   const projectNameCache = new Map<string, { name: string; at: number }>();
   async function resolveProjectName(projectId: string, knownName?: string | null): Promise<string> {
@@ -272,6 +275,17 @@ export default async function plugin(bb: BbPluginApi) {
         threadTitle,
         messageSeq,
       });
+      multica.captureFromMessage({
+        text: lastAssistantText,
+        sourceKind: "thread.idle",
+        dedupePrefix,
+        authorKind: "agent",
+        projectId: thread.projectId,
+        projectName,
+        threadId: thread.id,
+        threadTitle,
+        permalink: buildThreadPermalink(currentPublicUrl, thread.projectId, thread.id, messageSeq),
+      });
     } catch (err) {
       bb.log.error(`thread.idle handler error: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -346,6 +360,18 @@ export default async function plugin(bb: BbPluginApi) {
             threadId: ctx.thread.id,
             threadTitle,
             queuedCreatedAtMs: queuedFirst?.createdAt ?? null,
+          });
+          multica.captureFromMessage({
+            text,
+            blocks,
+            sourceKind: "message.dispatch",
+            dedupePrefix,
+            authorKind: ctx.initiator || "user",
+            projectId: ctx.thread.projectId,
+            projectName,
+            threadId: ctx.thread.id,
+            threadTitle,
+            permalink: buildThreadPermalink(currentPublicUrl, ctx.thread.projectId, ctx.thread.id),
           });
         }
       }
@@ -741,7 +767,10 @@ export default async function plugin(bb: BbPluginApi) {
   );
 
   // 5. CLI subcommands for operators and coding agents
-  registerAssistantMentionsCli(bb, db, () => currentAssistants);
+  registerAssistantMentionsCli(bb, db, () => currentAssistants, {
+    getMulticaConfig: () => currentMultica,
+    multicaStore: multica.store,
+  });
 
   bb.log.info(
     `assistant-mentions ${PLUGIN_VERSION} loaded (publicUrl=${currentPublicUrl || "<relative>"}, assistants=${currentAssistants.map((a) => a.id).join(",")})`,

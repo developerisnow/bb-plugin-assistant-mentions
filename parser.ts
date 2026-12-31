@@ -168,7 +168,7 @@ export function extractUserDispatchText(input: { text?: string; blocks?: readonl
       if (rec.type !== "text" || typeof rec.text !== "string") continue;
       // Skip GetBB's auto-appended mention resolution context blocks so they neither pollute snippets
       // nor inject suppression tokens into user-authored prompts.
-      if (/^Context for @[^\n]+\(resolved by plugin "[^"]+"\):/.test(rec.text)) continue;
+      if (/^Context for [@#$!~][^\n]+\(resolved by plugin "[^"]+"\):/.test(rec.text)) continue;
       parts.push(rec.text);
     }
     if (parts.length > 0) return parts.join("\n").trim();

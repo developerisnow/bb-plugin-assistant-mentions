@@ -4,7 +4,7 @@
 
 ## Быстрый старт (RU)
 
-**Зачем это:** зовите внешних AI-ассистентов (**Claude Code, Codex, Duet, Dots, Grok** или своего бота) через `@` прямо в треде [GetBB](https://github.com/get-bb/bb) — ответ приходит в тот же тред без копипаста и без бесконечных эхо-петель.
+**Зачем это:** зовите внешних AI-ассистентов (**Claude Code, Codex, агентов Multica, Duet, Dots, Grok** или своего бота) через `@` прямо в треде [GetBB](https://github.com/get-bb/bb) — ответ приходит в тот же тред без копипаста и без бесконечных эхо-петель.
 
 ### Кого можно подключить
 
@@ -12,6 +12,7 @@
 |---|---|---|
 | **Claude Code** | Встроенный локальный CLI-мост (`assistant-mentions-setup` / `service.mjs --agent claude`, `claude -p --tools ""`) | **Проверено** (живой ответ в треде, macOS) |
 | **Codex** | Встроенный локальный CLI-мост (`assistant-mentions-setup` / `service.mjs --agent codex`, `codex exec -s read-only`) | **Проверено** (живой ответ в треде, Linux и macOS) |
+| **Агенты Multica** (`OMPi-1`, `agy-3` и др.) | Встроенный опциональный провайдер внутри плагина (`multicaEnabled: false` по умолчанию; режимы `direct` и брокерский `bridge`, только разрешённые флэты/треды) | **Проверено** (живой ответ агента из треда Multica обратно в GetBB) |
 | **Duet** | Внешний HTTP-мост: опрос `GET /claims` → `GET /thread` → `POST /reply` с токеном `x-bb-plugin-token` | **Проверено** (живой ответ в треде через внешний HTTP-мост) |
 | **Dots** | Внешний HTTP-мост через HTTP API плагина (`GET /claims` → `POST /reply`) или `BRIDGE_WEBHOOK_URL` | Через HTTP API, **не проверено нами** |
 | **Grok** | Внешний HTTP-мост через HTTP API плагина, `BRIDGE_WEBHOOK_URL` или `BRIDGE_AGENT=command` | Через HTTP API, **не проверено нами** |
@@ -20,7 +21,7 @@
 **Установка одним сообщением** (для локальных `Claude Code` или `Codex`) — просто отправьте это своему агенту в GetBB:
 
 ```text
-Установи плагин командой bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.6.1 --yes, открой его скилл assistant-mentions-setup (путь есть в bb plugin list --json) и проведи меня до первого ответа ассистента в этом треде.
+Установи плагин командой bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.7.0 --yes, открой его скилл assistant-mentions-setup (путь есть в bb plugin list --json) и проведи меня до первого ответа ассистента в этом треде.
 ```
 
 **Что увидишь:** агент задаст один вопрос (кого звать — по умолчанию второй уже установленный локальный CLI `claude` или `codex`), сам настроит плагин, поднимет локальный мост как службу, позовёт ассистента в этом треде и покажет его первый ответ `[From: ...]`, а в конце даст команды остановки и удаления в одну строку.
@@ -36,7 +37,7 @@
 
 ## One-Message Quickstart (EN)
 
-**Why:** `@mention` external AI assistants (**Claude Code, Codex, Duet, Dots, Grok**, or your own bot) right inside a [GetBB](https://github.com/get-bb/bb) thread — and get their replies in the exact same thread without copy-pasting or infinite echo loops.
+**Why:** `@mention` external AI assistants (**Claude Code, Codex, Multica Agents, Duet, Dots, Grok**, or your own bot) right inside a [GetBB](https://github.com/get-bb/bb) thread — and get their replies in the exact same thread without copy-pasting or infinite echo loops.
 
 ### Supported Assistants
 
@@ -44,6 +45,7 @@
 |---|---|---|
 | **Claude Code** | Built-in local CLI bridge (`assistant-mentions-setup` / `service.mjs --agent claude`, `claude -p --tools ""`) | **Verified** (live thread reply, macOS) |
 | **Codex** | Built-in local CLI bridge (`assistant-mentions-setup` / `service.mjs --agent codex`, `codex exec -s read-only`) | **Verified** (live thread reply, Linux & macOS) |
+| **Multica Agents** (`OMPi-1`, `agy-3`, etc.) | Built-in optional provider inside this plugin (`multicaEnabled: false` by default; `direct` or broker-side `bridge` mode, allowlisted flats/threads only) | **Verified** (live Multica agent reply back into GetBB thread) |
 | **Duet** | External HTTP bridge polling `GET /claims` → `GET /thread` → `POST /reply` with `x-bb-plugin-token` | **Verified** (live thread reply via custom HTTP bridge) |
 | **Dots** | External HTTP bridge via the plugin HTTP API (`GET /claims` → `POST /reply`) or `BRIDGE_WEBHOOK_URL` | Via HTTP API, **not verified by us** |
 | **Grok** | External HTTP bridge via the plugin HTTP API, `BRIDGE_WEBHOOK_URL`, or `BRIDGE_AGENT=command` | Via HTTP API, **not verified by us** |
@@ -52,7 +54,7 @@
 **Send this one message to your GetBB agent** (for local `Claude Code` or `Codex`):
 
 ```text
-Install the plugin with bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.6.1 --yes, open its assistant-mentions-setup skill (path is in bb plugin list --json), and walk me through to the first assistant reply in this thread.
+Install the plugin with bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.7.0 --yes, open its assistant-mentions-setup skill (path is in bb plugin list --json), and walk me through to the first assistant reply in this thread.
 ```
 
 **What you will see:** your agent asks one question (who to summon — defaulting to your other locally installed CLI, `claude` or `codex`), configures the plugin without overwriting existing `publicUrl`/`mentionLabel`, starts the localhost-only bridge as a background service (`systemd --user` on Linux / `launchd` on macOS), runs a live mention check right in the thread until `[From: ...]` lands, and prints 1-command stop/start/uninstall instructions.
@@ -100,7 +102,28 @@ bb plugin reload assistant-mentions
 node "<PLUGIN_ROOT>/examples/minimal-bridge/service.mjs" install --assistant codex --agent codex --bb-url http://127.0.0.1:38886
 ```
 
-### 3. External Assistant via HTTP API — e.g. `Duet` (Verified) or Custom Bridge for `Dots` / `Grok`
+### 3. Multica Agents — Built-in Optional Provider (Verified, Off by Default)
+
+The plugin ships a built-in Multica provider (`multicaEnabled: false` by default) that adds allowlisted **Multica Agents** (`@`) and **Multica Flats & Threads** (`@` / `#`) right next to External Assistants in the composer menu:
+
+- **Remembered binding:** pick an agent + flat/thread once (via `#<targetId>` chip/text or the one-time prompt when multiple targets are allowed). The `(GetBB thread -> Multica flat & thread)` pair is saved in SQLite and reused automatically on subsequent mentions.
+- **Reply-only, idempotent, anti-loop:** every target requires an existing `parentCommentId` UUID (root comments are blocked), `dedupe_key` enforces 1 call = 1 comment, confirmation with a clickable Multica comment link posts back to GetBB (`[From: Multica] ... [no-ping]`), and the Multica agent's reply returns into the exact same GetBB thread (`[From: <Agent>] ...`) without triggering loops.
+- **Tenant isolation & broker-only tokens:** tenants see ONLY their explicit `multicaAgents` and `multicaTargets` allowlists (unlisted targets/agents return `403`). Raw plaintext tokens are rejected; use `multicaTokenSource` (`broker:<item>`, `file:/abs/path` `0600`, or `env:VAR_NAME`) in `direct` mode, or set `multicaMode: "bridge"` and run `examples/minimal-bridge/multica-bridge.mjs` on your secret-broker host so Multica PATs never touch tenant GetBB servers.
+
+```bash
+bb plugin config assistant-mentions set multicaEnabled true
+bb plugin config assistant-mentions set multicaMode "direct"   # or "bridge" for broker-isolated tenant hosts
+bb plugin config assistant-mentions set multicaApiUrl "http://127.0.0.1:18531"
+bb plugin config assistant-mentions set multicaWebUrl "https://bb.example.com"
+bb plugin config assistant-mentions set multicaWorkspaceSlug "my-team"
+bb plugin config assistant-mentions set multicaWorkspaceId "<WORKSPACE_UUID>"
+bb plugin config assistant-mentions set multicaTokenSource "broker:my-multica-pat"
+bb plugin config assistant-mentions set multicaAgents '[{"id":"ompi-1","agentId":"<AGENT_UUID>","name":"OMPi-1","aliases":["OMPi-1"]}]'
+bb plugin config assistant-mentions set multicaTargets '[{"id":"ops-main","label":"Ops Thread","issueId":"<ISSUE_UUID>","issueKey":"OPS-10","parentCommentId":"<THREAD_ROOT_UUID>"}]'
+bb plugin reload assistant-mentions
+```
+
+### 4. External Assistant via HTTP API — e.g. `Duet` (Verified) or Custom Bridge for `Dots` / `Grok`
 
 Register any external assistant in `assistants` JSON (for example `duet`, `dots`, `grok`), reload, and connect your relay over the plugin HTTP API using `x-bb-plugin-token` (`bb plugin token assistant-mentions`):
 
@@ -118,7 +141,7 @@ curl -sS -X POST -H "x-bb-plugin-token: $TOKEN" -H "content-type: application/js
   "http://127.0.0.1:38886/api/v1/plugins/assistant-mentions/http/reply"
 ```
 
-### 4. Custom HTTP Webhook (Verified)
+### 5. Custom HTTP Webhook (Verified)
 
 If your bot already exposes an HTTP endpoint accepting `{ claim, thread, messages }` and returning `{ "text": "..." }`, reuse the built-in bridge with zero extra polling code:
 

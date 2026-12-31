@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-assistant-mentions",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "license": "MIT",
   "type": "module",
   "description": "Mention external AI assistants in GetBB threads with @ autocomplete, durable SQLite claims, and loop-safe HTTP replies.",
@@ -19,6 +19,11 @@
     "parser.ts",
     "reply-header.ts",
     "reconcile.ts",
+    "multica-types.ts",
+    "multica-settings.ts",
+    "multica-store.ts",
+    "multica-client.ts",
+    "multica-provider.ts",
     "skills",
     "docs",
     "examples/minimal-bridge",
@@ -65,7 +70,7 @@
     ]
   },
   "scripts": {
-    "test": "node --experimental-strip-types --test parser.test.ts reply-header.test.ts server.test.ts examples/minimal-bridge/bridge.test.mjs examples/minimal-bridge/bridge-retry.test.mjs",
+    "test": "node --experimental-strip-types --test parser.test.ts reply-header.test.ts server.test.ts multica.test.ts examples/minimal-bridge/bridge.test.mjs examples/minimal-bridge/bridge-retry.test.mjs examples/minimal-bridge/multica-bridge.test.mjs",
     "typecheck": "tsc --noEmit",
     "bridge:demo": "node examples/minimal-bridge/bridge.mjs"
   },
