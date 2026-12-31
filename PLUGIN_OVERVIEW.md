@@ -12,7 +12,7 @@ Mention external AI assistants (**Claude Code**, **Codex**, **Multica Agents**, 
 
 ## Short recipes (verified methods)
 
-- **Local Claude Code or Codex:** install `bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.7.4 --yes` and ask your agent to run `assistant-mentions-setup`, or start `node examples/minimal-bridge/service.mjs install --assistant codex --agent codex --bb-url http://127.0.0.1:38886`.
+- **Local Claude Code or Codex:** install `bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.7.5 --yes` and ask your agent to run `assistant-mentions-setup`, or start `node examples/minimal-bridge/service.mjs install --assistant codex --agent codex --bb-url http://127.0.0.1:38886`.
 - **Multica Agents (optional, off by default):** enable `multicaEnabled=true`, configure explicit allowlists (`multicaAgents`, `multicaTargets` — each target requires an existing `parentCommentId` UUID; root comments are blocked), provide token strictly via `broker:<item>`, `file:<0600-path>`, or `env:<VAR>` (or run `examples/minimal-bridge/multica-bridge.mjs` on your broker host in `bridge` mode). Pick agent + flat/thread once in `@`/`#` autocomplete; the binding is remembered per GetBB thread, confirmation with comment link posts immediately, and the Multica agent's reply returns in place.
 - **External HTTP bridge (Duet, or custom relay for Dots / Grok):** register assistants in `assistants` JSON, reload, and poll `GET /claims` + `GET /thread` + `POST /reply` with `x-bb-plugin-token`.
 

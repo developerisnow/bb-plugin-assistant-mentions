@@ -470,6 +470,16 @@ export function formatGetbbUnlinkedReplyNotice(p: {
   return `[From: Multica] ${p.agentName} replied in ${p.issueKey} without linking to this request comment — not guessing. Check the thread: ${p.threadUrl} (still waiting for a direct reply). [no-ping]`;
 }
 
+export function formatGetbbTimeoutNotice(p: {
+  agentName: string;
+  issueKey: string;
+  threadUrl: string;
+  waitHours?: number;
+}): string {
+  const hours = Number.isFinite(p.waitHours) && (p.waitHours ?? 0) > 0 ? Math.round((p.waitHours ?? 3) * 10) / 10 : 3;
+  return `[From: Multica] No reply from ${p.agentName} in ${p.issueKey} after ${hours}h — check the thread: ${p.threadUrl} [no-ping]`;
+}
+
 export function formatTargetSelectionPrompt(targets: readonly MulticaTargetSpec[]): string {
   const lines = targets.map((t, i) => `${i + 1}. \`#${t.id}\` — ${t.issueKey} · ${t.label}`);
   return [

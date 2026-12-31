@@ -47,6 +47,8 @@ export const MULTICA_MIGRATIONS: readonly string[] = [
   `CREATE INDEX IF NOT EXISTS idx_multica_dispatches_thread ON multica_dispatches(thread_id, created_at, id)`,
   `ALTER TABLE multica_dispatches ADD COLUMN unlinked_comment_id TEXT`,
   `ALTER TABLE multica_dispatches ADD COLUMN unlinked_notice_seq INTEGER`,
+  `ALTER TABLE multica_dispatches ADD COLUMN timed_out_at TEXT`,
+  `ALTER TABLE multica_dispatches ADD COLUMN timeout_notice_seq INTEGER`,
 ];
 
 export class MulticaAccessError extends Error {
@@ -87,7 +89,7 @@ export interface MulticaDispatchRow {
   issue_key: string | null;
   parent_comment_id: string | null;
   request_text: string;
-  status: "awaiting_target" | "pending" | "sent" | "replied" | "failed";
+  status: "awaiting_target" | "pending" | "sent" | "replied" | "timed_out" | "failed";
   multica_comment_id: string | null;
   multica_comment_url: string | null;
   sent_notice_seq: number | null;
@@ -96,6 +98,8 @@ export interface MulticaDispatchRow {
   reply_seq: number | null;
   unlinked_comment_id: string | null;
   unlinked_notice_seq: number | null;
+  timed_out_at: string | null;
+  timeout_notice_seq: number | null;
   error_message: string | null;
   created_at: string;
   sent_at: string | null;
@@ -127,6 +131,8 @@ export interface MulticaDispatchDto {
   replySeq: number | null;
   unlinkedCommentId: string | null;
   unlinkedNoticeSeq: number | null;
+  timedOutAt: string | null;
+  timeoutNoticeSeq: number | null;
   errorMessage: string | null;
   createdAt: string;
   sentAt: string | null;
@@ -159,6 +165,8 @@ export function toDispatchDto(r: MulticaDispatchRow): MulticaDispatchDto {
     replySeq: r.reply_seq,
     unlinkedCommentId: r.unlinked_comment_id ?? null,
     unlinkedNoticeSeq: r.unlinked_notice_seq ?? null,
+    timedOutAt: r.timed_out_at ?? null,
+    timeoutNoticeSeq: r.timeout_notice_seq ?? null,
     errorMessage: r.error_message,
     createdAt: r.created_at,
     sentAt: r.sent_at,
@@ -412,6 +420,21 @@ export function createMulticaStore(db: ReturnType<BbPluginApi["storage"]["databa
     return { changed: res.changes > 0, dispatch: getDispatch(p.dispatchId) };
   }
 
+  function markTimedOut(p: {
+    dispatchId: string;
+    timeoutNoticeSeq?: number | null;
+  }): { changed: boolean; dispatch: MulticaDispatchDto | null } {
+    const nowIso = new Date().toISOString();
+    const res = db
+      .prepare(
+        `UPDATE multica_dispatches
+         SET status = 'timed_out', timed_out_at = ?, timeout_notice_seq = ?
+         WHERE id = ? AND status = 'sent' AND reply_comment_id IS NULL AND timed_out_at IS NULL`,
+      )
+      .run(nowIso, p.timeoutNoticeSeq ?? null, p.dispatchId);
+    return { changed: res.changes > 0, dispatch: getDispatch(p.dispatchId) };
+  }
+
   function markFailed(dispatchId: string, errorMessage: string): { changed: boolean; dispatch: MulticaDispatchDto | null } {
     const res = db
       .prepare(
@@ -433,7 +456,7 @@ export function createMulticaStore(db: ReturnType<BbPluginApi["storage"]["databa
       status: string;
       cnt: number;
     }>;
-    const out: Record<string, number> = { awaiting_target: 0, pending: 0, sent: 0, replied: 0, failed: 0 };
+    const out: Record<string, number> = { awaiting_target: 0, pending: 0, sent: 0, replied: 0, timed_out: 0, failed: 0 };
     for (const r of rows) out[r.status] = r.cnt;
     return out;
   }
@@ -447,6 +470,7 @@ export function createMulticaStore(db: ReturnType<BbPluginApi["storage"]["databa
     markSent,
     markReplied,
     markUnlinkedNoticed,
+    markTimedOut,
     markFailed,
     hasAwaitingTarget,
     counts,

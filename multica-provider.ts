@@ -9,6 +9,7 @@ import {
   formatForbiddenRouteNotice,
   formatGetbbReplyNotice,
   formatGetbbSentNotice,
+  formatGetbbTimeoutNotice,
   formatGetbbUnlinkedReplyNotice,
   formatMulticaOutboundComment,
   formatTargetSelectionPrompt,
@@ -16,7 +17,7 @@ import {
   type MulticaConfig,
 } from "./multica-types.ts";
 
-const REPLY_WATCH_TTL_MS = 30 * 60_000;
+export const DEFAULT_REPLY_WATCH_TTL_MS = 3 * 60 * 60_000;
 const DIRECT_POLL_MS = 3_000;
 
 export function registerMulticaProvider(opts: {
@@ -24,8 +25,12 @@ export function registerMulticaProvider(opts: {
   db: ReturnType<BbPluginApi["storage"]["database"]>;
   getConfig: () => MulticaConfig;
   fetchImpl?: typeof fetch;
+  replyWatchTtlMs?: number;
+  nowMs?: () => number;
 }) {
   const { bb, db, getConfig } = opts;
+  const replyWatchTtlMs = Math.max(1_000, Math.min(24 * 60 * 60_000, opts.replyWatchTtlMs ?? DEFAULT_REPLY_WATCH_TTL_MS));
+  const nowMs = opts.nowMs ?? (() => Date.now());
   const store = createMulticaStore(db);
 
   const tokenResolver = createMulticaTokenResolver({
@@ -228,7 +233,6 @@ export function registerMulticaProvider(opts: {
   async function pollOneReplyDirect(d: MulticaDispatchDto): Promise<void> {
     const cfg = getConfig();
     if (!cfg.enabled || cfg.mode !== "direct" || !d.issueId || !d.parentCommentId || !d.multicaCommentId) return;
-    if (d.sentAt && Date.now() - Date.parse(d.sentAt) > REPLY_WATCH_TTL_MS) return;
     try {
       const comments = await api.listThreadComments({ issueId: d.issueId, parentCommentId: d.parentCommentId });
       const match = findAgentReplyAfter({
@@ -238,8 +242,55 @@ export function registerMulticaProvider(opts: {
         afterCreatedAt: d.sentAt,
         expectedAgentUuid: d.agentUuid,
       });
-      if (!match) return;
-      if (match.kind === "unlinked") {
+      if (match && match.kind === "reply") {
+        const replyUrl = buildMulticaCommentUrl({
+          webUrl: cfg.webUrl || cfg.apiUrl,
+          workspaceSlug: cfg.workspaceSlug,
+          issueKey: d.issueKey || d.issueId,
+          commentId: match.id,
+        });
+        const marked = store.markReplied({ dispatchId: d.id, replyCommentId: match.id, replyCommentUrl: replyUrl });
+        if (marked.changed) {
+          const seq = await postThreadNotice(
+            d.threadId,
+            formatGetbbReplyNotice({ agentName: d.agentName, text: match.content, replyUrl }),
+          );
+          if (seq !== null) {
+            db.prepare("UPDATE multica_dispatches SET reply_seq = ? WHERE id = ?").run(seq, d.id);
+          }
+          bb.log.info(`multica reply delivered dispatch=${d.id} reply=${match.id} thread=${d.threadId}`);
+        }
+        return;
+      }
+
+      const elapsedMs = d.sentAt ? nowMs() - Date.parse(d.sentAt) : 0;
+      if (Number.isFinite(elapsedMs) && elapsedMs >= replyWatchTtlMs) {
+        const marked = store.markTimedOut({ dispatchId: d.id });
+        if (marked.changed) {
+          const threadUrl = buildMulticaCommentUrl({
+            webUrl: cfg.webUrl || cfg.apiUrl,
+            workspaceSlug: cfg.workspaceSlug,
+            issueKey: d.issueKey || d.issueId,
+            commentId: d.parentCommentId,
+          });
+          const seq = await postThreadNotice(
+            d.threadId,
+            formatGetbbTimeoutNotice({
+              agentName: d.agentName,
+              issueKey: d.issueKey || "Multica",
+              threadUrl,
+              waitHours: replyWatchTtlMs / 3_600_000,
+            }),
+          );
+          if (seq !== null) {
+            db.prepare("UPDATE multica_dispatches SET timeout_notice_seq = ? WHERE id = ?").run(seq, d.id);
+          }
+          bb.log.info(`multica wait timeout notice posted dispatch=${d.id} thread=${d.threadId}`);
+        }
+        return;
+      }
+
+      if (match && match.kind === "unlinked") {
         const marked = store.markUnlinkedNoticed({ dispatchId: d.id, unlinkedCommentId: match.id });
         if (marked.changed) {
           const threadUrl = buildMulticaCommentUrl({
@@ -261,24 +312,6 @@ export function registerMulticaProvider(opts: {
           }
           bb.log.info(`multica unlinked reply hint posted dispatch=${d.id} comment=${match.id} thread=${d.threadId}`);
         }
-        return;
-      }
-      const replyUrl = buildMulticaCommentUrl({
-        webUrl: cfg.webUrl || cfg.apiUrl,
-        workspaceSlug: cfg.workspaceSlug,
-        issueKey: d.issueKey || d.issueId,
-        commentId: match.id,
-      });
-      const marked = store.markReplied({ dispatchId: d.id, replyCommentId: match.id, replyCommentUrl: replyUrl });
-      if (marked.changed) {
-        const seq = await postThreadNotice(
-          d.threadId,
-          formatGetbbReplyNotice({ agentName: d.agentName, text: match.content, replyUrl }),
-        );
-        if (seq !== null) {
-          db.prepare("UPDATE multica_dispatches SET reply_seq = ? WHERE id = ?").run(seq, d.id);
-        }
-        bb.log.info(`multica reply delivered dispatch=${d.id} reply=${match.id} thread=${d.threadId}`);
       }
     } catch (err) {
       const msg = redactToken(err instanceof Error ? err.message : String(err), tokenResolver.peekCached());
@@ -545,6 +578,35 @@ export function registerMulticaProvider(opts: {
       }
     }
     return c.json({ ok: true, duplicate: !res.changed, unlinkedNoticeSeq, dispatch: store.getDispatch(parsed.data.dispatchId) });
+  }, { auth: "token" });
+
+  const timeoutSchema = z.object({
+    dispatchId: z.string().min(1).max(64),
+    threadUrl: z.string().min(1).max(500),
+    waitHours: z.number().positive().max(24).optional(),
+  }).strict();
+  bb.http.route("POST", "/multica/dispatches/timeout", async (c) => {
+    const parsed = timeoutSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ ok: false, error: parsed.error.issues[0]?.message || "invalid body" }, 400);
+    const existing = store.getDispatch(parsed.data.dispatchId);
+    if (!existing) return c.json({ ok: false, error: "dispatch_not_found" }, 404);
+    const res = store.markTimedOut({ dispatchId: parsed.data.dispatchId });
+    let timeoutNoticeSeq: number | null = res.dispatch?.timeoutNoticeSeq ?? null;
+    if (res.changed && res.dispatch) {
+      timeoutNoticeSeq = await postThreadNotice(
+        res.dispatch.threadId,
+        formatGetbbTimeoutNotice({
+          agentName: res.dispatch.agentName,
+          issueKey: res.dispatch.issueKey || "Multica",
+          threadUrl: parsed.data.threadUrl,
+          waitHours: parsed.data.waitHours,
+        }),
+      );
+      if (timeoutNoticeSeq !== null) {
+        db.prepare("UPDATE multica_dispatches SET timeout_notice_seq = ? WHERE id = ?").run(timeoutNoticeSeq, res.dispatch.id);
+      }
+    }
+    return c.json({ ok: true, duplicate: !res.changed, timeoutNoticeSeq, dispatch: store.getDispatch(parsed.data.dispatchId) });
   }, { auth: "token" });
 
   const failSchema = z.object({ dispatchId: z.string().min(1).max(64), error: z.string().min(1).max(500) }).strict();
