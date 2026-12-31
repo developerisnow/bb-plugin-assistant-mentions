@@ -5,7 +5,7 @@ import { registerAssistantMentionsCli, toDto, type ClaimRow } from "./cli.ts";
 import { registerMulticaProvider } from "./multica-provider.ts";
 import { DEFAULT_MULTICA_CONFIG, MULTICA_SETTINGS_DESCRIPTORS, parseMulticaConfig } from "./multica-settings.ts";
 import { MULTICA_MIGRATIONS } from "./multica-store.ts";
-import type { MulticaConfig } from "./multica-types.ts";
+import { isMulticaBridgeMessage, type MulticaConfig } from "./multica-types.ts";
 import {
   DEFAULT_ASSISTANTS, DEFAULT_ASSISTANTS_JSON, DEFAULT_MENTION_LABEL,
   buildSnippet, buildThreadPermalink, extractMentions, extractUserDispatchText,
@@ -17,7 +17,7 @@ import {
   findMatchingAssistantSeq,
 } from "./reconcile.ts";
 
-const PLUGIN_VERSION = "0.7.3";
+const PLUGIN_VERSION = "0.7.4";
 const THREAD_ID_RE = /^thr_[a-z0-9]+$/i;
 const CLAIM_ID_RE = /^clm_[a-z0-9_]+$/i;
 const MAX_MSG_CHARS = 8_000;
@@ -152,6 +152,7 @@ export default async function plugin(bb: BbPluginApi) {
     messageSeq?: number | null;
     queuedCreatedAtMs?: number | null;
   }): number {
+    if (isMulticaBridgeMessage(params.text)) return 0;
     const matches = extractMentions({ text: params.text, blocks: params.blocks }, currentAssistants);
     if (matches.length === 0) return 0;
 
