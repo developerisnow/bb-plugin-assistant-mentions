@@ -16,6 +16,8 @@ export interface MulticaTargetSpec {
   issueKey: string;
   parentCommentId: string;
   description: string;
+  defaultAgentId?: string;
+  aliases?: string[];
 }
 
 export interface MulticaConfig {
@@ -136,7 +138,36 @@ export function parseMulticaTargetsJson(
       };
     }
     const description = typeof rec.description === "string" ? rec.description.trim().slice(0, 160) : "";
-    out.push({ id, label, issueId, issueKey, parentCommentId, description });
+    let defaultAgentId: string | undefined;
+    if (rec.defaultAgentId !== undefined && rec.defaultAgentId !== null && rec.defaultAgentId !== "") {
+      if (typeof rec.defaultAgentId !== "string" || !ID_RE.test(rec.defaultAgentId.trim().toLowerCase())) {
+        return { ok: false, error: `multicaTargets[${i}].defaultAgentId must match ${ID_RE.source}` };
+      }
+      defaultAgentId = rec.defaultAgentId.trim().toLowerCase();
+    }
+    let aliases: string[] | undefined;
+    if (rec.aliases !== undefined && rec.aliases !== null) {
+      if (!Array.isArray(rec.aliases) || rec.aliases.length > 20) {
+        return { ok: false, error: `multicaTargets[${i}].aliases must be an array (0..20 items)` };
+      }
+      aliases = [];
+      const seenAlias = new Set<string>();
+      for (const rawAlias of rec.aliases) {
+        if (typeof rawAlias !== "string") return { ok: false, error: `multicaTargets[${i}].aliases must be strings` };
+        const cleaned = rawAlias.trim().replace(/^[@#]+/, "").replace(/\s+/g, " ");
+        if (!cleaned || cleaned.length > 64) return { ok: false, error: `multicaTargets[${i}].aliases entry invalid` };
+        const key = cleaned.toLowerCase();
+        if (!seenAlias.has(key)) {
+          seenAlias.add(key);
+          aliases.push(cleaned);
+        }
+      }
+    }
+    out.push({
+      id, label, issueId, issueKey, parentCommentId, description,
+      ...(defaultAgentId ? { defaultAgentId } : {}),
+      ...(aliases && aliases.length > 0 ? { aliases } : {}),
+    });
   }
   return { ok: true, targets: out };
 }
@@ -280,7 +311,34 @@ export function extractMulticaMentions(
     }
   }
 
-  // Match explicit #targetId or #ISSUE-KEY references in plain text
+  // Match named routes via @<routeAlias> (targets with defaultAgentId or explicit aliases)
+  if (!target) {
+    const routeCands: Array<{ alias: string; spec: MulticaTargetSpec; re: RegExp }> = [];
+    for (const t of allowedTargets) {
+      const names = t.aliases && t.aliases.length > 0 ? t.aliases : t.defaultAgentId ? [t.id] : [];
+      for (const alias of names) {
+        routeCands.push({ alias, spec: t, re: new RegExp(`@${escapeRegex(alias).replace(/\\ /g, "\\s+")}`, "giu") });
+      }
+    }
+    routeCands.sort((x, y) => y.alias.length - x.alias.length);
+    for (const { spec, re } of routeCands) {
+      let hit = false;
+      for (const m of cleaned.matchAll(re)) {
+        const start = m.index ?? 0;
+        const end = start + m[0].length;
+        const prev = start > 0 ? cleaned[start - 1] : "";
+        const next = end < cleaned.length ? cleaned[end] : "";
+        if (prev && LEFT_BLOCK_RE.test(prev)) continue;
+        if (next && RIGHT_BLOCK_RE.test(next)) continue;
+        target = { target: spec, via: "text" };
+        hit = true;
+        break;
+      }
+      if (hit) break;
+    }
+  }
+
+  // Match explicit #targetId / #routeAlias / #ISSUE-KEY references in plain text
   if (!target) {
     for (const m of cleaned.matchAll(/(?:^|[\s(])#([a-zA-Z][a-zA-Z0-9_-]{1,31})\b/g)) {
       const raw = m[1];
@@ -289,14 +347,48 @@ export function extractMulticaMentions(
         target = { target: byId, via: "text" };
         break;
       }
+      const byAlias = allowedTargets.find((t) => (t.aliases ?? []).some((a) => a.toLowerCase() === raw.toLowerCase()));
+      if (byAlias) {
+        target = { target: byAlias, via: "text" };
+        break;
+      }
       const byKey = targetByKey.get(raw.toUpperCase());
       if (byKey && byKey.length === 1) {
         target = { target: byKey[0], via: "text" };
         break;
       }
-      if (ISSUE_KEY_RE.test(raw.toUpperCase())) {
-        forbiddenTargetRefs.push(raw.toUpperCase());
+      forbiddenTargetRefs.push(raw);
+    }
+  }
+
+  // Detect unlisted @<prefix>-<unknown> when named routes share a common hyphenated namespace (e.g. route-*)
+  if (!target && agents.length === 0) {
+    const prefixes = new Set(
+      allowedTargets
+        .filter((t) => t.defaultAgentId && t.id.includes("-"))
+        .map((t) => `${t.id.split("-")[0]}-`),
+    );
+    for (const prefix of prefixes) {
+      const nsRe = new RegExp(`@(${escapeRegex(prefix)}[a-zA-Z0-9_-]{1,31})\\b`, "gi");
+      for (const m of cleaned.matchAll(nsRe)) {
+        const start = m.index ?? 0;
+        const prev = start > 0 ? cleaned[start - 1] : "";
+        if (prev && LEFT_BLOCK_RE.test(prev)) continue;
+        const candidate = m[1];
+        if (!targetById.has(candidate.toLowerCase()) && !agentById.has(candidate.toLowerCase())) {
+          forbiddenTargetRefs.push(candidate);
+        }
       }
+    }
+  }
+
+  // If a named route with defaultAgentId was picked without an explicit @agent, resolve its default agent
+  if (target && agents.length === 0 && target.target.defaultAgentId) {
+    const defAgent = agentById.get(target.target.defaultAgentId.toLowerCase());
+    if (defAgent) {
+      agents.push({ agent: defAgent, matchedAlias: `@${target.target.id}`, via: target.via });
+    } else {
+      forbiddenAgentRefs.push(target.target.defaultAgentId);
     }
   }
 
@@ -354,4 +446,12 @@ export function formatTargetSelectionPrompt(targets: readonly MulticaTargetSpec[
     ...lines,
     "Reply with `#<id>` or pick it from `#` autocomplete. [no-ping]",
   ].join("\n");
+}
+
+export function formatForbiddenRouteNotice(p: {
+  forbiddenRefs: readonly string[];
+  allowedTargets: readonly MulticaTargetSpec[];
+}): string {
+  const allowedList = p.allowedTargets.map((t) => `\`${t.id}\``).join(", ") || "none";
+  return `[From: Multica] Access denied: route/agent (${p.forbiddenRefs.join(", ")}) is not in this workspace allowlist. Allowed routes: ${allowedList}. [no-ping]`;
 }
