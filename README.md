@@ -21,7 +21,7 @@
 **Установка одним сообщением** (для локальных `Claude Code` или `Codex`) — просто отправьте это своему агенту в GetBB:
 
 ```text
-Установи плагин командой bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.7.0 --yes, открой его скилл assistant-mentions-setup (путь есть в bb plugin list --json) и проведи меня до первого ответа ассистента в этом треде.
+Установи плагин командой bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.7.1 --yes, открой его скилл assistant-mentions-setup (путь есть в bb plugin list --json) и проведи меня до первого ответа ассистента в этом треде.
 ```
 
 **Что увидишь:** агент задаст один вопрос (кого звать — по умолчанию второй уже установленный локальный CLI `claude` или `codex`), сам настроит плагин, поднимет локальный мост как службу, позовёт ассистента в этом треде и покажет его первый ответ `[From: ...]`, а в конце даст команды остановки и удаления в одну строку.
@@ -54,7 +54,7 @@
 **Send this one message to your GetBB agent** (for local `Claude Code` or `Codex`):
 
 ```text
-Install the plugin with bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.7.0 --yes, open its assistant-mentions-setup skill (path is in bb plugin list --json), and walk me through to the first assistant reply in this thread.
+Install the plugin with bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.7.1 --yes, open its assistant-mentions-setup skill (path is in bb plugin list --json), and walk me through to the first assistant reply in this thread.
 ```
 
 **What you will see:** your agent asks one question (who to summon — defaulting to your other locally installed CLI, `claude` or `codex`), configures the plugin without overwriting existing `publicUrl`/`mentionLabel`, starts the localhost-only bridge as a background service (`systemd --user` on Linux / `launchd` on macOS), runs a live mention check right in the thread until `[From: ...]` lands, and prints 1-command stop/start/uninstall instructions.
@@ -119,7 +119,7 @@ bb plugin config assistant-mentions set multicaWorkspaceSlug "my-team"
 bb plugin config assistant-mentions set multicaWorkspaceId "<WORKSPACE_UUID>"
 bb plugin config assistant-mentions set multicaTokenSource "broker:my-multica-pat"
 bb plugin config assistant-mentions set multicaAgents '[{"id":"ompi-1","agentId":"<AGENT_UUID>","name":"OMPi-1","aliases":["OMPi-1"]}]'
-bb plugin config assistant-mentions set multicaTargets '[{"id":"ops-main","label":"Ops Thread","issueId":"<ISSUE_UUID>","issueKey":"OPS-10","parentCommentId":"<THREAD_ROOT_UUID>"}]'
+bb plugin config assistant-mentions set multicaTargets '[{"id":"ops-main","label":"Ops Thread","issueId":"<ISSUE_UUID>","issueKey":"OPS-10","parentCommentId":"<THREAD_ROOT_UUID>","defaultAgentId":"ompi-1","aliases":["ops-main"]}]'
 bb plugin reload assistant-mentions
 ```
 

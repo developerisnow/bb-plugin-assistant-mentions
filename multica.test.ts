@@ -301,3 +301,73 @@ test("multica client enforces parentCommentId UUID, reads broker token without l
   });
   assert.deepEqual(found, { id: "32345678-1234-4123-8123-1234567890ab", content: "All checks passed.", createdAt: "2026-12-31T13:00:10Z" });
 });
+
+test("named Multica routes show flat/thread/agent before sending, dispatch by route alias, and reject unknown routes clearly", async () => {
+  const sentToGetbb: string[] = [];
+  let seq = 1;
+  const thr = makeThread("thr_route1");
+  const ROUTE_VIDEO = { ...TARGET_A, id: "route-video", label: "Video Harness", defaultAgentId: "ompi-1", aliases: ["route-video"] };
+  const ROUTE_ENV = { ...TARGET_B, id: "route-env", label: "Environment", defaultAgentId: "agy-3", aliases: ["route-env"] };
+
+  const host = createFakePluginHost({
+    pluginId: "assistant-mentions",
+    appUrl: "https://bb.example.com",
+    settings: {
+      publicUrl: "https://bb.example.com",
+      assistants: "[]",
+      multicaEnabled: true,
+      multicaMode: "bridge",
+      multicaAgents: JSON.stringify([AGENT_OMPI, AGENT_AGY]),
+      multicaTargets: JSON.stringify([ROUTE_VIDEO, ROUTE_ENV]),
+    },
+    sdk: {
+      projects: { list: async () => [{ id: "proj_1", name: "Demo Project" }] },
+      threads: {
+        get: async () => thr,
+        timeline: async () => ({ maxSeq: seq, rows: [] }),
+        queuedMessages: { list: async () => [] },
+        send: async (args: { input: Array<{ text?: string }> }) => {
+          sentToGetbb.push(args.input[0]?.text ?? "");
+          seq += 1;
+          return { ok: true, delivery: "sent", messageSequence: seq };
+        },
+      },
+    } as never,
+  });
+
+  try {
+    await plugin(host.bb);
+    const targetProv = host.harness.inspection.registrations.mentionProviders.find((p) => p.id === "multica-target")!;
+    const items = await targetProv.search({
+      query: "route",
+      trigger: "@",
+      projectId: "proj_1",
+      threadId: thr.id,
+      experimental_signal: new AbortController().signal,
+    });
+    assert.equal(items.length, 2);
+    assert.equal(items[0].title, "route-video");
+    assert.equal(items[0].subtitle, "OPS-10 · Video Harness → OMPi-1");
+    assert.equal(items[1].title, "route-env");
+    assert.equal(items[1].subtitle, "OPS-20 · Environment → agy-3");
+
+    const hook = host.harness.inspection.registrations.hooks["message.dispatch"]!;
+
+    // 1. Unknown route (@route-voice or #route-voice) -> clear refusal listing ONLY allowed routes, 0 dispatches
+    await hook(makeDispatchCtx(thr, "@route-voice send audio status"));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(((await fetchJson(host, "GET", "/multica/dispatches")).data.dispatches as unknown[]).length, 0);
+    assert.ok(sentToGetbb.at(-1)!.includes("route-voice") && sentToGetbb.at(-1)!.includes("`route-video`") && sentToGetbb.at(-1)!.includes("`route-env`"));
+
+    // 2. Allowed named route (@route-video) -> dispatches directly to OPS-10 + parentCommentId + OMPi-1 without asking
+    await hook(makeDispatchCtx(thr, "@route-video render check"));
+    const dispatches = (await fetchJson(host, "GET", "/multica/dispatches")).data.dispatches as Array<Record<string, unknown>>;
+    assert.equal(dispatches.length, 1);
+    assert.equal(dispatches[0].status, "pending");
+    assert.equal(dispatches[0].targetId, "route-video");
+    assert.equal(dispatches[0].issueKey, "OPS-10");
+    assert.equal(dispatches[0].agentSpecId, "ompi-1");
+  } finally {
+    await host.harness.lifecycle.dispose();
+  }
+});

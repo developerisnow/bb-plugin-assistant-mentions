@@ -214,7 +214,11 @@ test("service.mjs installs, checks status, stops, and uninstalls detached bridge
     assert.equal(statSync(join(configDir, "reviewer.token")).mode & 0o777, 0o600);
     assert.equal(JSON.stringify(installed).includes(token), false);
 
-    const st = getServiceStatus({ assistant: "reviewer", configDir });
+    let st = getServiceStatus({ assistant: "reviewer", configDir });
+    for (let i = 0; i < 20 && !st.logTail.some((l) => l.includes("[bridge] connected")); i++) {
+      await new Promise((r) => setTimeout(r, 150));
+      st = getServiceStatus({ assistant: "reviewer", configDir });
+    }
     assert.equal(st.running, true);
     assert.equal(st.logTail.some((l) => l.includes("[bridge] connected")), true);
     assert.equal(st.logTail.some((l) => l.includes(token)), false);

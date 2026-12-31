@@ -6,6 +6,7 @@ import { createMulticaStore, MulticaAccessError, type MulticaDispatchDto } from 
 import {
   buildMulticaCommentUrl,
   extractMulticaMentions,
+  formatForbiddenRouteNotice,
   formatGetbbReplyNotice,
   formatGetbbSentNotice,
   formatMulticaOutboundComment,
@@ -96,7 +97,7 @@ export function registerMulticaProvider(opts: {
     },
   });
 
-  // 2. Composer @/# mention provider for allowlisted Multica Flats & Threads (empty when disabled)
+  // 2. Composer @/# mention provider for allowlisted Multica Flats, Threads & Named Routes (empty when disabled)
   bb.ui.registerMentionProvider({
     id: "multica-target",
     label: getConfig().targetLabel,
@@ -105,22 +106,47 @@ export function registerMulticaProvider(opts: {
       const cfg = getConfig();
       if (!cfg.enabled || cfg.targets.length === 0) return [];
       const q = query.trim().toLowerCase();
-      const labelHit = Boolean(q) && (cfg.targetLabel.toLowerCase().includes(q) || "multica".includes(q) || "flat".includes(q));
+      const labelHit = Boolean(q) && (cfg.targetLabel.toLowerCase().includes(q) || "multica".includes(q) || "flat".includes(q) || "route".includes(q));
+      const agentById = new Map(cfg.agents.map((a) => [a.id.toLowerCase(), a]));
       return cfg.targets
-        .filter((t) => !q || labelHit || t.id.includes(q) || t.issueKey.toLowerCase().includes(q) || t.label.toLowerCase().includes(q) || t.description.toLowerCase().includes(q))
-        .map((t) => ({
-          id: t.id,
-          title: `${t.issueKey} · ${t.label}`,
-          subtitle: t.description || `Existing Multica thread (#${t.id})`,
-        }));
+        .filter((t) => {
+          if (!q || labelHit) return true;
+          const ag = t.defaultAgentId ? agentById.get(t.defaultAgentId.toLowerCase()) : undefined;
+          return (
+            t.id.includes(q) ||
+            t.issueKey.toLowerCase().includes(q) ||
+            t.label.toLowerCase().includes(q) ||
+            t.description.toLowerCase().includes(q) ||
+            (t.aliases ?? []).some((a) => a.toLowerCase().includes(q)) ||
+            Boolean(ag && ag.name.toLowerCase().includes(q))
+          );
+        })
+        .map((t) => {
+          const ag = t.defaultAgentId ? agentById.get(t.defaultAgentId.toLowerCase()) : undefined;
+          if (ag) {
+            return {
+              id: t.id,
+              title: t.id,
+              subtitle: `${t.issueKey} · ${t.label} → ${ag.name}`,
+            };
+          }
+          return {
+            id: t.id,
+            title: `${t.issueKey} · ${t.label}`,
+            subtitle: t.description || `Existing Multica thread (#${t.id})`,
+          };
+        });
     },
     resolve(itemId) {
       const cfg = getConfig();
       if (!cfg.enabled) return { context: "Multica provider is disabled." };
       const found = cfg.targets.find((t) => t.id === itemId.toLowerCase());
-      if (!found) return { context: `Multica target (${itemId}) is not allowed in this workspace.` };
+      if (!found) return { context: `Multica route (${itemId}) is not allowed in this workspace.` };
+      const ag = found.defaultAgentId ? cfg.agents.find((a) => a.id === found.defaultAgentId) : null;
       return {
-        context: `Selected Multica target: ${found.issueKey} · ${found.label} (#${found.id}). This flat/thread is remembered for this GetBB dialog.`,
+        context: ag
+          ? `Selected Multica route "${found.id}": ${found.issueKey} · ${found.label} → ${ag.name}. The plugin dispatches this mention to Multica and posts the reply back here; avoid re-mentioning it.`
+          : `Selected Multica target: ${found.issueKey} · ${found.label} (#${found.id}). This flat/thread is remembered for this GetBB dialog.`,
       };
     },
   });
@@ -256,9 +282,9 @@ export function registerMulticaProvider(opts: {
     if (extracted.suppressed) return 0;
 
     if (extracted.forbiddenAgentRefs.length > 0 || extracted.forbiddenTargetRefs.length > 0) {
-      const denied = [...extracted.forbiddenAgentRefs, ...extracted.forbiddenTargetRefs].join(", ");
-      bb.log.warn(`multica access denied thread=${p.threadId} refs=${denied}`);
-      void postThreadNotice(p.threadId, "[From: Multica] Access denied: requested agent or flat/thread is not in this workspace allowlist. [no-ping]");
+      const denied = [...extracted.forbiddenAgentRefs, ...extracted.forbiddenTargetRefs];
+      bb.log.warn(`multica access denied thread=${p.threadId} refs=${denied.join(", ")}`);
+      void postThreadNotice(p.threadId, formatForbiddenRouteNotice({ forbiddenRefs: denied, allowedTargets: cfg.targets }));
       return 0;
     }
 
