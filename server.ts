@@ -17,7 +17,7 @@ import {
   findMatchingAssistantSeq,
 } from "./reconcile.ts";
 
-const PLUGIN_VERSION = "0.7.1";
+const PLUGIN_VERSION = "0.7.2";
 const THREAD_ID_RE = /^thr_[a-z0-9]+$/i;
 const CLAIM_ID_RE = /^clm_[a-z0-9_]+$/i;
 const MAX_MSG_CHARS = 8_000;
@@ -275,17 +275,8 @@ export default async function plugin(bb: BbPluginApi) {
         threadTitle,
         messageSeq,
       });
-      multica.captureFromMessage({
-        text: lastAssistantText,
-        sourceKind: "thread.idle",
-        dedupePrefix,
-        authorKind: "agent",
-        projectId: thread.projectId,
-        projectName,
-        threadId: thread.id,
-        threadTitle,
-        permalink: buildThreadPermalink(currentPublicUrl, thread.projectId, thread.id, messageSeq),
-      });
+      // Multica dispatches are strictly human-initiated (message.dispatch, initiator === "user");
+      // model replies on thread.idle must never trigger Multica comments or agent runs.
     } catch (err) {
       bb.log.error(`thread.idle handler error: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -367,6 +358,8 @@ export default async function plugin(bb: BbPluginApi) {
             sourceKind: "message.dispatch",
             dedupePrefix,
             authorKind: ctx.initiator || "user",
+            senderThreadId: ctx.senderThreadId ?? null,
+            originPluginId: ctx.originPluginId ?? null,
             projectId: ctx.thread.projectId,
             projectName,
             threadId: ctx.thread.id,

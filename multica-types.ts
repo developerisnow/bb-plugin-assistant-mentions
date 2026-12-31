@@ -392,7 +392,25 @@ export function extractMulticaMentions(
     }
   }
 
-  return { agents, target, forbiddenAgentRefs, forbiddenTargetRefs, suppressed: false };
+  const dedupeRefs = (refs: string[]): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const r of refs) {
+      const k = r.toLowerCase();
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(r);
+    }
+    return out;
+  };
+
+  return {
+    agents,
+    target,
+    forbiddenAgentRefs: dedupeRefs(forbiddenAgentRefs),
+    forbiddenTargetRefs: dedupeRefs(forbiddenTargetRefs),
+    suppressed: false,
+  };
 }
 
 export function buildMulticaCommentUrl(p: {
@@ -452,6 +470,13 @@ export function formatForbiddenRouteNotice(p: {
   forbiddenRefs: readonly string[];
   allowedTargets: readonly MulticaTargetSpec[];
 }): string {
+  const seen = new Set<string>();
+  const uniqRefs = p.forbiddenRefs.filter((r) => {
+    const k = r.toLowerCase();
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
   const allowedList = p.allowedTargets.map((t) => `\`${t.id}\``).join(", ") || "none";
-  return `[From: Multica] Access denied: route/agent (${p.forbiddenRefs.join(", ")}) is not in this workspace allowlist. Allowed routes: ${allowedList}. [no-ping]`;
+  return `[From: Multica] Access denied: route/agent (${uniqRefs.join(", ")}) is not in this workspace allowlist. Allowed routes: ${allowedList}. [no-ping]`;
 }

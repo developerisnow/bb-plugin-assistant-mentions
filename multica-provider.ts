@@ -90,8 +90,9 @@ export function registerMulticaProvider(opts: {
       return {
         context: [
           `Multica agent mentioned: ${found.name} (id: ${found.id}).`,
-          "The assistant-mentions plugin dispatches this mention to the bound Multica thread and posts the reply back here.",
-          "Avoid echo loops: do not re-mention this agent with @ unless starting a new Multica request.",
+          "The assistant-mentions plugin dispatches the user's message to the bound Multica thread and posts the external agent's reply back here as `[From: " + found.name + "]`.",
+          "Do NOT perform this request yourself, do NOT claim it is done / reply \"готово\" / \"done\", and do NOT repeat the @mention handle.",
+          "Reply with at most one short line (e.g. \"Передал, жду ответ.\" / \"Forwarded, waiting for reply.\") and wait for `[From: " + found.name + "]`.",
         ].join("\n"),
       };
     },
@@ -145,11 +146,35 @@ export function registerMulticaProvider(opts: {
       const ag = found.defaultAgentId ? cfg.agents.find((a) => a.id === found.defaultAgentId) : null;
       return {
         context: ag
-          ? `Selected Multica route "${found.id}": ${found.issueKey} · ${found.label} → ${ag.name}. The plugin dispatches this mention to Multica and posts the reply back here; avoid re-mentioning it.`
-          : `Selected Multica target: ${found.issueKey} · ${found.label} (#${found.id}). This flat/thread is remembered for this GetBB dialog.`,
+          ? [
+              `Selected Multica route "${found.id}": ${found.issueKey} · ${found.label} → ${ag.name}.`,
+              `The assistant-mentions plugin dispatches the user's message to Multica and posts the external agent's reply back here as \`[From: ${ag.name}]\`.`,
+              `Do NOT execute this request yourself, do NOT claim it is done / say "готово" / "done", and do NOT repeat \`@${found.id}\` or \`@${ag.name}\`.`,
+              `Reply with at most one short line ("Передал, жду ответ." / "Forwarded, waiting for reply.") and wait for \`[From: ${ag.name}]\`.`,
+            ].join("\n")
+          : `Selected Multica target: ${found.issueKey} · ${found.label} (#${found.id}). This flat/thread is remembered for this GetBB dialog. Wait for the external Multica agent's \`[From: ...]\` reply before claiming anything is done.`,
       };
     },
   });
+
+  // 2b. Contribute concise agent instructions whenever Multica routing is enabled,
+  // so GetBB models stay silent or post one short "waiting for reply" line instead of
+  // answering on behalf of the Multica agent or claiming "готово"/"done" prematurely.
+  if (typeof bb.agents?.contributeInstructions === "function") {
+    bb.agents.contributeInstructions(() => {
+      const cfg = getConfig();
+      if (!cfg.enabled || (cfg.agents.length === 0 && cfg.targets.length === 0)) return null;
+      const routes = cfg.targets.map((t) => `@${t.id}`).join(", ");
+      const agents = cfg.agents.map((a) => `@${a.name}`).join(", ");
+      return [
+        "## Multica External Agent Handoff Rule (assistant-mentions)",
+        `When a human user's message is addressed to an external Multica route (${routes || "none"}) or Multica agent (${agents || "none"}), the \`assistant-mentions\` plugin dispatches that request to Multica and delivers the agent's real answer back into this thread as \`[From: <Agent>]\`.`,
+        "1. Do NOT execute that external Multica request yourself and do NOT reply \"готово\" / \"done\" before `[From: <Agent>]` arrives.",
+        "2. Reply with at most ONE short line (e.g. \"Передал, жду ответ.\" / \"Forwarded, waiting for reply.\") — or stay minimal — and wait for `[From: <Agent>]`.",
+        "3. Never re-mention `@route` or `@agent` handles in your reply; only the external agent's `[From: <Agent>]` message completes the task.",
+      ].join("\n");
+    });
+  }
 
   async function dispatchOneDirect(d: MulticaDispatchDto): Promise<void> {
     const cfg = getConfig();
@@ -262,13 +287,19 @@ export function registerMulticaProvider(opts: {
     },
   });
 
-  // 3. Called from server.ts message.dispatch & thread.idle hooks
+  // 3. Called from server.ts message.dispatch hook ONLY.
+  // Hard invariant: ONLY direct human user messages (message.dispatch, authorKind === "user",
+  // no senderThreadId, no originPluginId) may trigger Multica dispatches or route refusals.
+  // Model replies (thread.idle), quotes (> ...), code blocks, plugin notices, and agent echoes
+  // NEVER dispatch to Multica.
   function captureFromMessage(p: {
     text: string;
     blocks?: readonly unknown[];
     sourceKind: "thread.idle" | "message.dispatch";
     dedupePrefix: string;
     authorKind: string;
+    senderThreadId?: string | null;
+    originPluginId?: string | null;
     projectId: string;
     projectName: string;
     threadId: string;
@@ -278,13 +309,25 @@ export function registerMulticaProvider(opts: {
     const cfg = getConfig();
     if (!cfg.enabled) return 0;
 
+    // Strict human-only admission gate: model replies, echoes, agent-to-agent, and plugin notices never invoke Multica.
+    if (p.sourceKind !== "message.dispatch" || p.authorKind !== "user" || p.senderThreadId || p.originPluginId) {
+      return 0;
+    }
+
     const extracted = extractMulticaMentions({ text: p.text, blocks: p.blocks }, cfg.agents, cfg.targets);
     if (extracted.suppressed) return 0;
 
-    if (extracted.forbiddenAgentRefs.length > 0 || extracted.forbiddenTargetRefs.length > 0) {
-      const denied = [...extracted.forbiddenAgentRefs, ...extracted.forbiddenTargetRefs];
-      bb.log.warn(`multica access denied thread=${p.threadId} refs=${denied.join(", ")}`);
-      void postThreadNotice(p.threadId, formatForbiddenRouteNotice({ forbiddenRefs: denied, allowedTargets: cfg.targets }));
+    const rawDenied = [...extracted.forbiddenAgentRefs, ...extracted.forbiddenTargetRefs];
+    const seenDenied = new Set<string>();
+    const uniqueDenied = rawDenied.filter((r) => {
+      const k = r.toLowerCase();
+      if (seenDenied.has(k)) return false;
+      seenDenied.add(k);
+      return true;
+    });
+    if (uniqueDenied.length > 0) {
+      bb.log.warn(`multica access denied thread=${p.threadId} refs=${uniqueDenied.join(", ")}`);
+      void postThreadNotice(p.threadId, formatForbiddenRouteNotice({ forbiddenRefs: uniqueDenied, allowedTargets: cfg.targets }));
       return 0;
     }
 

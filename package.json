@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-assistant-mentions",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "license": "MIT",
   "type": "module",
   "description": "Mention external AI assistants in GetBB threads with @ autocomplete, durable SQLite claims, and loop-safe HTTP replies.",
