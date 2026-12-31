@@ -558,7 +558,7 @@ test("bot test: all HTTP routes require token auth and thread.idle anchors perma
 
   try {
     const routes = host.harness.inspection.registrations.httpRoutes;
-    assert.equal(routes.length, 6);
+    assert.equal(routes.length, 12);
     for (const r of routes) {
       assert.equal(r.auth, "token", `route ${r.method} ${r.path} must use token auth`);
     }

@@ -1,0 +1,426 @@
+// Optional Multica mention provider, allowlisted binding/dispatch pipeline, direct worker, and bridge HTTP API.
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import { createMulticaApiClient, createMulticaTokenResolver, findAgentReplyAfter, redactToken } from "./multica-client.ts";
+import { createMulticaStore, MulticaAccessError, type MulticaDispatchDto } from "./multica-store.ts";
+import {
+  buildMulticaCommentUrl,
+  extractMulticaMentions,
+  formatGetbbReplyNotice,
+  formatGetbbSentNotice,
+  formatMulticaOutboundComment,
+  formatTargetSelectionPrompt,
+  UUID_RE,
+  type MulticaConfig,
+} from "./multica-types.ts";
+
+const REPLY_WATCH_TTL_MS = 30 * 60_000;
+const DIRECT_POLL_MS = 3_000;
+
+export function registerMulticaProvider(opts: {
+  bb: BbPluginApi;
+  db: ReturnType<BbPluginApi["storage"]["database"]>;
+  getConfig: () => MulticaConfig;
+  fetchImpl?: typeof fetch;
+}) {
+  const { bb, db, getConfig } = opts;
+  const store = createMulticaStore(db);
+
+  const tokenResolver = createMulticaTokenResolver({
+    getSource: () => getConfig().tokenSource,
+    getBrokerBin: () => getConfig().brokerBin,
+    getTaskRef: () => getConfig().brokerTaskRef,
+  });
+
+  const api = createMulticaApiClient({
+    getApiUrl: () => getConfig().apiUrl,
+    getWorkspaceId: () => getConfig().workspaceId,
+    resolveToken: (o) => tokenResolver.resolve(o),
+    fetchImpl: opts.fetchImpl,
+  });
+
+  async function postThreadNotice(threadId: string, text: string): Promise<number | null> {
+    try {
+      const sent = await bb.sdk.threads.send({
+        threadId,
+        input: [{ type: "text", text, mentions: [] }],
+        mode: "queue-if-active",
+        originPluginId: bb.pluginId,
+      });
+      return sent.delivery === "sent" && typeof sent.messageSequence === "number" ? sent.messageSequence : null;
+    } catch (err) {
+      bb.log.warn(`multica thread notice failed thread=${threadId}: ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+  }
+
+  // 1. Composer @ mention provider for allowlisted Multica Agents (empty when disabled)
+  bb.ui.registerMentionProvider({
+    id: "multica-agent",
+    label: getConfig().agentLabel,
+    triggers: ["@"],
+    search({ query, threadId }) {
+      const cfg = getConfig();
+      if (!cfg.enabled || cfg.agents.length === 0) return [];
+      const q = query.trim().toLowerCase();
+      const labelHit = Boolean(q) && (cfg.agentLabel.toLowerCase().includes(q) || "multica".includes(q));
+      const bound = threadId ? store.getBinding(threadId) : null;
+      const validBound = bound ? cfg.targets.find((t) => t.id === bound.target_id) : null;
+      const autoTarget = !validBound && cfg.targets.length === 1 ? cfg.targets[0] : null;
+      const routeHint = validBound
+        ? `→ ${validBound.issueKey} · ${validBound.label}`
+        : autoTarget
+          ? `→ ${autoTarget.issueKey} · ${autoTarget.label}`
+          : "Pick target via #flat-thread";
+
+      return cfg.agents
+        .filter((a) => !q || labelHit || a.id.includes(q) || a.name.toLowerCase().includes(q) || a.description.toLowerCase().includes(q) || a.aliases.some((x) => x.toLowerCase().includes(q)))
+        .map((a) => ({
+          id: a.id,
+          title: a.name,
+          subtitle: a.description ? `${a.description} (${routeHint})` : routeHint,
+        }));
+    },
+    resolve(itemId) {
+      const cfg = getConfig();
+      if (!cfg.enabled) return { context: "Multica provider is disabled." };
+      const found = cfg.agents.find((a) => a.id === itemId.toLowerCase());
+      if (!found) return { context: `Multica agent (${itemId}) is not allowed or not configured.` };
+      return {
+        context: [
+          `Multica agent mentioned: ${found.name} (id: ${found.id}).`,
+          "The assistant-mentions plugin dispatches this mention to the bound Multica thread and posts the reply back here.",
+          "Avoid echo loops: do not re-mention this agent with @ unless starting a new Multica request.",
+        ].join("\n"),
+      };
+    },
+  });
+
+  // 2. Composer @/# mention provider for allowlisted Multica Flats & Threads (empty when disabled)
+  bb.ui.registerMentionProvider({
+    id: "multica-target",
+    label: getConfig().targetLabel,
+    triggers: ["@", "#"],
+    search({ query }) {
+      const cfg = getConfig();
+      if (!cfg.enabled || cfg.targets.length === 0) return [];
+      const q = query.trim().toLowerCase();
+      const labelHit = Boolean(q) && (cfg.targetLabel.toLowerCase().includes(q) || "multica".includes(q) || "flat".includes(q));
+      return cfg.targets
+        .filter((t) => !q || labelHit || t.id.includes(q) || t.issueKey.toLowerCase().includes(q) || t.label.toLowerCase().includes(q) || t.description.toLowerCase().includes(q))
+        .map((t) => ({
+          id: t.id,
+          title: `${t.issueKey} · ${t.label}`,
+          subtitle: t.description || `Existing Multica thread (#${t.id})`,
+        }));
+    },
+    resolve(itemId) {
+      const cfg = getConfig();
+      if (!cfg.enabled) return { context: "Multica provider is disabled." };
+      const found = cfg.targets.find((t) => t.id === itemId.toLowerCase());
+      if (!found) return { context: `Multica target (${itemId}) is not allowed in this workspace.` };
+      return {
+        context: `Selected Multica target: ${found.issueKey} · ${found.label} (#${found.id}). This flat/thread is remembered for this GetBB dialog.`,
+      };
+    },
+  });
+
+  async function dispatchOneDirect(d: MulticaDispatchDto): Promise<void> {
+    const cfg = getConfig();
+    if (!cfg.enabled || cfg.mode !== "direct") return;
+    if (!d.issueId || !d.issueKey || !d.parentCommentId || !UUID_RE.test(d.parentCommentId)) {
+      store.markFailed(d.id, "Missing or invalid Multica target thread root UUID");
+      return;
+    }
+    const agent = cfg.agents.find((a) => a.id === d.agentSpecId);
+    const target = cfg.targets.find((t) => t.id === d.targetId);
+    if (!agent || !target) {
+      store.markFailed(d.id, "Access denied: agent or target is no longer in the workspace allowlist");
+      return;
+    }
+    try {
+      const content = formatMulticaOutboundComment({
+        agent,
+        authorKind: d.authorKind,
+        projectName: d.projectName,
+        threadTitle: d.threadTitle,
+        permalink: d.permalink,
+        text: d.requestText,
+        dispatchId: d.id,
+      });
+      const saved = await api.postReplyComment({ issueId: target.issueId, parentCommentId: target.parentCommentId, content });
+      const commentUrl = buildMulticaCommentUrl({
+        webUrl: cfg.webUrl || cfg.apiUrl,
+        workspaceSlug: cfg.workspaceSlug,
+        issueKey: target.issueKey,
+        commentId: saved.id,
+      });
+      const marked = store.markSent({ dispatchId: d.id, multicaCommentId: saved.id, multicaCommentUrl: commentUrl });
+      if (marked.changed) {
+        const noticeSeq = await postThreadNotice(
+          d.threadId,
+          formatGetbbSentNotice({ agentName: agent.name, issueKey: target.issueKey, commentUrl }),
+        );
+        if (noticeSeq !== null) {
+          db.prepare("UPDATE multica_dispatches SET sent_notice_seq = ? WHERE id = ?").run(noticeSeq, d.id);
+        }
+        bb.log.info(`multica sent dispatch=${d.id} comment=${saved.id} agent=${agent.name} issue=${target.issueKey}`);
+      }
+    } catch (err) {
+      const msg = redactToken(err instanceof Error ? err.message : String(err), tokenResolver.peekCached());
+      store.markFailed(d.id, msg);
+      bb.log.warn(`multica dispatch failed id=${d.id}: ${msg}`);
+    }
+  }
+
+  async function pollOneReplyDirect(d: MulticaDispatchDto): Promise<void> {
+    const cfg = getConfig();
+    if (!cfg.enabled || cfg.mode !== "direct" || !d.issueId || !d.parentCommentId || !d.multicaCommentId) return;
+    if (d.sentAt && Date.now() - Date.parse(d.sentAt) > REPLY_WATCH_TTL_MS) return;
+    try {
+      const comments = await api.listThreadComments({ issueId: d.issueId, parentCommentId: d.parentCommentId });
+      const reply = findAgentReplyAfter({
+        comments,
+        afterCommentId: d.multicaCommentId,
+        afterCreatedAt: d.sentAt,
+        expectedAgentUuid: d.agentUuid,
+      });
+      if (!reply) return;
+      const replyUrl = buildMulticaCommentUrl({
+        webUrl: cfg.webUrl || cfg.apiUrl,
+        workspaceSlug: cfg.workspaceSlug,
+        issueKey: d.issueKey || d.issueId,
+        commentId: reply.id,
+      });
+      const marked = store.markReplied({ dispatchId: d.id, replyCommentId: reply.id, replyCommentUrl: replyUrl });
+      if (marked.changed) {
+        const seq = await postThreadNotice(
+          d.threadId,
+          formatGetbbReplyNotice({ agentName: d.agentName, text: reply.content, replyUrl }),
+        );
+        if (seq !== null) {
+          db.prepare("UPDATE multica_dispatches SET reply_seq = ? WHERE id = ?").run(seq, d.id);
+        }
+        bb.log.info(`multica reply delivered dispatch=${d.id} reply=${reply.id} thread=${d.threadId}`);
+      }
+    } catch (err) {
+      const msg = redactToken(err instanceof Error ? err.message : String(err), tokenResolver.peekCached());
+      bb.log.warn(`multica reply poll error dispatch=${d.id}: ${msg}`);
+    }
+  }
+
+  async function runDirectTick(): Promise<void> {
+    const cfg = getConfig();
+    if (!cfg.enabled || cfg.mode !== "direct") return;
+    for (const d of store.listDispatches({ status: "pending", limit: 20 })) {
+      await dispatchOneDirect(d);
+    }
+    for (const d of store.listDispatches({ status: "sent", limit: 20 })) {
+      await pollOneReplyDirect(d);
+    }
+  }
+
+  bb.background.service("multica-dispatch-worker", {
+    async start(signal) {
+      while (!signal.aborted) {
+        await runDirectTick();
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, DIRECT_POLL_MS);
+          t.unref?.();
+          signal.addEventListener("abort", () => {
+            clearTimeout(t);
+            resolve();
+          }, { once: true });
+        });
+      }
+    },
+  });
+
+  // 3. Called from server.ts message.dispatch & thread.idle hooks
+  function captureFromMessage(p: {
+    text: string;
+    blocks?: readonly unknown[];
+    sourceKind: "thread.idle" | "message.dispatch";
+    dedupePrefix: string;
+    authorKind: string;
+    projectId: string;
+    projectName: string;
+    threadId: string;
+    threadTitle: string;
+    permalink: string;
+  }): number {
+    const cfg = getConfig();
+    if (!cfg.enabled) return 0;
+
+    const extracted = extractMulticaMentions({ text: p.text, blocks: p.blocks }, cfg.agents, cfg.targets);
+    if (extracted.suppressed) return 0;
+
+    if (extracted.forbiddenAgentRefs.length > 0 || extracted.forbiddenTargetRefs.length > 0) {
+      const denied = [...extracted.forbiddenAgentRefs, ...extracted.forbiddenTargetRefs].join(", ");
+      bb.log.warn(`multica access denied thread=${p.threadId} refs=${denied}`);
+      void postThreadNotice(p.threadId, "[From: Multica] Access denied: requested agent or flat/thread is not in this workspace allowlist. [no-ping]");
+      return 0;
+    }
+
+    // Target-only reply binds an awaiting thread without requiring a second @agent mention
+    if (extracted.agents.length === 0 && extracted.target && store.hasAwaitingTarget(p.threadId)) {
+      const { promoted } = store.bindThread({
+        threadId: p.threadId,
+        targetId: extracted.target.target.id,
+        allowedTargets: cfg.targets,
+      });
+      if (promoted.length > 0 && cfg.mode === "direct") {
+        void runDirectTick();
+      }
+      return promoted.length;
+    }
+
+    if (extracted.agents.length === 0) return 0;
+
+    let createdCount = 0;
+    let promptedSelection = false;
+    for (const match of extracted.agents) {
+      try {
+        const res = store.enqueueDispatch({
+          dedupeKey: `mc:${p.dedupePrefix}:${match.agent.id}`,
+          threadId: p.threadId,
+          projectId: p.projectId,
+          projectName: p.projectName,
+          threadTitle: p.threadTitle,
+          permalink: p.permalink,
+          authorKind: p.authorKind,
+          agent: match.agent,
+          explicitTarget: extracted.target?.target ?? null,
+          requestText: p.text,
+          allowedAgents: cfg.agents,
+          allowedTargets: cfg.targets,
+        });
+        if (res.created) createdCount++;
+        if (res.needsTargetSelection && !promptedSelection) {
+          promptedSelection = true;
+          void postThreadNotice(p.threadId, formatTargetSelectionPrompt(cfg.targets));
+        }
+      } catch (err) {
+        if (err instanceof MulticaAccessError) {
+          bb.log.warn(`multica access error thread=${p.threadId}: ${err.message}`);
+          void postThreadNotice(p.threadId, `[From: Multica] Access denied: ${err.message}. [no-ping]`);
+        } else {
+          bb.log.error(`multica capture error: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+
+    if (createdCount > 0 && cfg.mode === "direct") {
+      void runDirectTick();
+    }
+    return createdCount;
+  }
+
+  // 4. Token-authenticated HTTP endpoints for bridge mode & inspection
+  bb.http.route("GET", "/multica/status", (c) => {
+    const cfg = getConfig();
+    return c.json({
+      ok: true,
+      enabled: cfg.enabled,
+      mode: cfg.mode,
+      agentsCount: cfg.agents.length,
+      targetsCount: cfg.targets.length,
+      dispatches: store.counts(),
+    });
+  }, { auth: "token" });
+
+  bb.http.route("GET", "/multica/dispatches", (c) => {
+    const status = c.req.query("status")?.trim() || "all";
+    const threadId = c.req.query("threadId")?.trim() || undefined;
+    const limit = Number(c.req.query("limit") ?? "50");
+    return c.json({ ok: true, dispatches: store.listDispatches({ status, threadId, limit }) });
+  }, { auth: "token" });
+
+  const bindSchema = z.object({ threadId: z.string().regex(/^thr_[a-z0-9]+$/i), targetId: z.string().min(1).max(32) }).strict();
+  bb.http.route("POST", "/multica/bind", async (c) => {
+    const cfg = getConfig();
+    if (!cfg.enabled) return c.json({ ok: false, error: "multica provider is disabled" }, 403);
+    const parsed = bindSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ ok: false, error: parsed.error.issues[0]?.message || "invalid body" }, 400);
+    try {
+      const { binding, promoted } = store.bindThread({
+        threadId: parsed.data.threadId,
+        targetId: parsed.data.targetId,
+        allowedTargets: cfg.targets,
+      });
+      if (promoted.length > 0 && cfg.mode === "direct") void runDirectTick();
+      return c.json({ ok: true, binding, promotedCount: promoted.length });
+    } catch (err) {
+      if (err instanceof MulticaAccessError) return c.json({ ok: false, error: err.message, code: err.code }, 403);
+      throw err;
+    }
+  }, { auth: "token" });
+
+  const sentSchema = z.object({
+    dispatchId: z.string().min(1).max(64),
+    multicaCommentId: z.string().regex(UUID_RE),
+    multicaCommentUrl: z.string().min(1).max(500),
+  }).strict();
+  bb.http.route("POST", "/multica/dispatches/sent", async (c) => {
+    const parsed = sentSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ ok: false, error: parsed.error.issues[0]?.message || "invalid body" }, 400);
+    const existing = store.getDispatch(parsed.data.dispatchId);
+    if (!existing) return c.json({ ok: false, error: "dispatch_not_found" }, 404);
+    const res = store.markSent(parsed.data);
+    let sentNoticeSeq: number | null = res.dispatch?.sentNoticeSeq ?? null;
+    if (res.changed && res.dispatch) {
+      sentNoticeSeq = await postThreadNotice(
+        res.dispatch.threadId,
+        formatGetbbSentNotice({
+          agentName: res.dispatch.agentName,
+          issueKey: res.dispatch.issueKey || "Multica",
+          commentUrl: parsed.data.multicaCommentUrl,
+        }),
+      );
+      if (sentNoticeSeq !== null) {
+        db.prepare("UPDATE multica_dispatches SET sent_notice_seq = ? WHERE id = ?").run(sentNoticeSeq, res.dispatch.id);
+      }
+    }
+    return c.json({ ok: true, duplicate: !res.changed, sentNoticeSeq, dispatch: store.getDispatch(parsed.data.dispatchId) });
+  }, { auth: "token" });
+
+  const replySchema = z.object({
+    dispatchId: z.string().min(1).max(64),
+    replyCommentId: z.string().regex(UUID_RE),
+    replyCommentUrl: z.string().min(1).max(500),
+    text: z.string().min(1).max(16_000),
+  }).strict();
+  bb.http.route("POST", "/multica/dispatches/reply", async (c) => {
+    const parsed = replySchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ ok: false, error: parsed.error.issues[0]?.message || "invalid body" }, 400);
+    const existing = store.getDispatch(parsed.data.dispatchId);
+    if (!existing) return c.json({ ok: false, error: "dispatch_not_found" }, 404);
+    const res = store.markReplied(parsed.data);
+    let replySeq: number | null = res.dispatch?.replySeq ?? null;
+    if (res.changed && res.dispatch) {
+      replySeq = await postThreadNotice(
+        res.dispatch.threadId,
+        formatGetbbReplyNotice({
+          agentName: res.dispatch.agentName,
+          text: parsed.data.text,
+          replyUrl: parsed.data.replyCommentUrl,
+        }),
+      );
+      if (replySeq !== null) {
+        db.prepare("UPDATE multica_dispatches SET reply_seq = ? WHERE id = ?").run(replySeq, res.dispatch.id);
+      }
+    }
+    return c.json({ ok: true, duplicate: !res.changed, replySeq, dispatch: store.getDispatch(parsed.data.dispatchId) });
+  }, { auth: "token" });
+
+  const failSchema = z.object({ dispatchId: z.string().min(1).max(64), error: z.string().min(1).max(500) }).strict();
+  bb.http.route("POST", "/multica/dispatches/fail", async (c) => {
+    const parsed = failSchema.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return c.json({ ok: false, error: parsed.error.issues[0]?.message || "invalid body" }, 400);
+    const res = store.markFailed(parsed.data.dispatchId, parsed.data.error);
+    if (!res.dispatch) return c.json({ ok: false, error: "dispatch_not_found" }, 404);
+    return c.json({ ok: true, changed: res.changed, dispatch: res.dispatch });
+  }, { auth: "token" });
+
+  return { store, captureFromMessage, runDirectTick };
+}

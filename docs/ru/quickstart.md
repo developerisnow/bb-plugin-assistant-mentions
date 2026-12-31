@@ -1,6 +1,6 @@
 # Assistant Mentions — быстрый старт (RU)
 
-Зовите внешних AI-ассистентов (**Claude Code, Codex, Duet, Dots, Grok** или своего бота) через `@` прямо в треде [GetBB](https://github.com/get-bb/bb) — ответ приходит в тот же тред без копипаста и без бесконечных эхо-петель.
+Зовите внешних AI-ассистентов (**Claude Code, Codex, агентов Multica, Duet, Dots, Grok** или своего бота) через `@` прямо в треде [GetBB](https://github.com/get-bb/bb) — ответ приходит в тот же тред без копипаста и без бесконечных эхо-петель.
 
 ## Кого можно подключить
 
@@ -8,6 +8,7 @@
 |---|---|---|
 | **Claude Code** | Встроенный локальный CLI-мост (`assistant-mentions-setup` / `service.mjs --agent claude`, `claude -p --tools ""`) | **Проверено** (живой ответ, macOS) |
 | **Codex** | Встроенный локальный CLI-мост (`assistant-mentions-setup` / `service.mjs --agent codex`, `codex exec -s read-only`) | **Проверено** (живой ответ, Linux и macOS) |
+| **Агенты Multica** (`OMPi-1`, `agy-3` и др.) | Встроенный опциональный провайдер (`multicaEnabled: false` по умолчанию; `direct` или брокерский `bridge`, только разрешённые флэты/треды) | **Проверено** (живой ответ из треда Multica обратно в GetBB) |
 | **Duet** | Внешний HTTP-мост: `GET /claims` → `GET /thread` → `POST /reply` с токеном `x-bb-plugin-token` | **Проверено** (живой ответ через внешний HTTP-мост) |
 | **Dots** | Внешний HTTP-мост через HTTP API плагина или `BRIDGE_WEBHOOK_URL` | Через HTTP API, **не проверено нами** |
 | **Grok** | Внешний HTTP-мост через HTTP API плагина, `BRIDGE_WEBHOOK_URL` или `BRIDGE_AGENT=command` | Через HTTP API, **не проверено нами** |
@@ -26,10 +27,10 @@
 Отправьте своему агенту в GetBB **одно сообщение**:
 
 ```text
-Установи плагин командой bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.6.1 --yes, открой его скилл assistant-mentions-setup (путь есть в bb plugin list --json) и проведи меня до первого ответа ассистента в этом треде.
+Установи плагин командой bb plugin install git:https://github.com/developerisnow/bb-plugin-assistant-mentions@v0.7.0 --yes, открой его скилл assistant-mentions-setup (путь есть в bb plugin list --json) и проведи меня до первого ответа ассистента в этом треде.
 ```
 
-Агент поставит плагин по тегу `v0.6.1`, задаст **один вопрос** (кого звать — по умолчанию второй уже установленный локальный CLI), настроит плагин (не затирая `publicUrl`, `mentionLabel` и других ассистентов), запустит локальный мост как службу (`systemd --user` / `launchd`), проверит живой ответ `[From: ...]` в треде и выдаст команды остановки и удаления.
+Агент поставит плагин по тегу `v0.7.0`, задаст **один вопрос** (кого звать — по умолчанию второй уже установленный локальный CLI), настроит плагин (не затирая `publicUrl`, `mentionLabel` и других ассистентов), запустит локальный мост как службу (`systemd --user` / `launchd`), проверит живой ответ `[From: ...]` в треде и выдаст команды остановки и удаления.
 
 Для внешних ассистентов по HTTP API (**Duet**, а также свой мост для **Dots** / **Grok**) добавьте запись в `assistants` и подключайтесь к `/api/v1/plugins/assistant-mentions/http/claims`, `/thread` и `POST /reply` с заголовком `x-bb-plugin-token` (короткие рецепты — в [корневом README](../../README.md)).
 
