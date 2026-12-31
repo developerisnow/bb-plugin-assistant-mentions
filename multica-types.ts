@@ -454,7 +454,12 @@ export function formatGetbbSentNotice(p: { agentName: string; issueKey: string; 
 
 export function formatGetbbReplyNotice(p: { agentName: string; text: string; replyUrl: string }): string {
   const clean = String(p.text ?? "").trim().slice(0, 14_000);
-  return `[From: ${p.agentName}] ${clean}\n\n(Multica: ${p.replyUrl})`;
+  return `[From: ${p.agentName}] ${clean}\n\n(Multica: ${p.replyUrl}) [no-ping]`;
+}
+
+export function isMulticaBridgeMessage(text: string): boolean {
+  const raw = String(text ?? "");
+  return /^\s*\[From:\s*Multica\]/i.test(raw) || /\(Multica:\s*https?:\/\/[^)\s]+\)/i.test(raw);
 }
 
 export function formatGetbbUnlinkedReplyNotice(p: {

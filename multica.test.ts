@@ -442,6 +442,80 @@ test("parent-bound reply matching: two requests + foreign submission in same thr
     assert.equal(good.status, 200);
     assert.equal((good.data.dispatch as Record<string, unknown>).status, "replied");
     assert.ok(sentNotices.at(-1)!.includes("[From: OMPi-1] Real answer for dialog 1"));
+    assert.ok(sentNotices.at(-1)!.includes("[no-ping]"));
+  } finally {
+    await host.harness.lifecycle.dispose();
+  }
+});
+
+test("Multica reply delivered into GetBB never creates false external-assistant claims even when text mentions another assistant", async () => {
+  const sentNotices: string[] = [];
+  let seq = 1;
+  const thr = makeThread("thr_noping1");
+  const REQ_1 = "11111111-1111-4111-8111-000000000011";
+  const REPLY_1 = "44444444-4444-4444-8444-000000000011";
+
+  const host = createFakePluginHost({
+    pluginId: "assistant-mentions",
+    appUrl: "https://bb.example.com",
+    settings: {
+      publicUrl: "https://bb.example.com",
+      assistants: JSON.stringify([
+        { id: "reviewer", name: "Reviewer Helper", description: "External reviewer", aliases: ["Reviewer Helper", "Reviewer"] },
+      ]),
+      multicaEnabled: true,
+      multicaMode: "bridge",
+      multicaAgents: JSON.stringify([AGENT_OMPI]),
+      multicaTargets: JSON.stringify([{ ...TARGET_A, defaultAgentId: "ompi-1", aliases: ["ops-a"] }]),
+    },
+    sdk: {
+      projects: { list: async () => [{ id: "proj_1", name: "Demo" }] },
+      threads: {
+        get: async () => thr,
+        timeline: async () => ({ maxSeq: seq, rows: [] }),
+        queuedMessages: { list: async () => [] },
+        send: async (args: { input: Array<{ text?: string }> }) => {
+          sentNotices.push(args.input[0]?.text ?? "");
+          seq += 1;
+          return { ok: true, delivery: "sent", messageSequence: seq };
+        },
+      },
+    } as never,
+  });
+
+  try {
+    await plugin(host.bb);
+    const hook = host.harness.inspection.registrations.hooks["message.dispatch"]!;
+    await hook(makeDispatchCtx(thr, "@ops-a run check"));
+    const dId = ((await fetchJson(host, "GET", "/multica/dispatches")).data.dispatches as Array<Record<string, unknown>>)[0].id as string;
+    await fetchJson(host, "POST", "/multica/dispatches/sent", {
+      dispatchId: dId,
+      multicaCommentId: REQ_1,
+      multicaCommentUrl: `https://bb.example.com/demo/issues/OPS-10#comment-${REQ_1}`,
+    });
+
+    // Deliver a Multica reply whose body contains an external-assistant mention ([@Reviewer Helper](...) and @Reviewer)
+    const delivered = await fetchJson(host, "POST", "/multica/dispatches/reply", {
+      dispatchId: dId,
+      replyCommentId: REPLY_1,
+      replyCommentUrl: `https://bb.example.com/demo/issues/OPS-10#comment-${REPLY_1}`,
+      replyParentId: REQ_1,
+      text: "Done — cc [@Reviewer Helper](mention://member/11111111-1111-4111-8111-111111111111) and @Reviewer.",
+    });
+    assert.equal(delivered.status, 200);
+    const postedReply = sentNotices.at(-1)!;
+    assert.ok(postedReply.includes("(Multica: https://bb.example.com/demo/issues/OPS-10#comment-") && postedReply.includes("[no-ping]"));
+
+    // Simulate GetBB dispatching that posted Multica reply (both with [no-ping] and legacy without [no-ping]) and model quoting it on thread.idle
+    await hook({ ...makeDispatchCtx(thr, postedReply), originPluginId: "assistant-mentions" });
+    await hook(makeDispatchCtx(thr, postedReply.replace(" [no-ping]", "")));
+    await host.harness.behavior.emitThreadEvent("thread.idle", {
+      thread: thr,
+      lastAssistantText: `Received: ${postedReply}`,
+    });
+
+    const claimsRes = await fetchJson(host, "GET", "/claims?limit=20");
+    assert.equal((claimsRes.data.claims as unknown[]).length, 0, "Multica replies must never create external-assistant claims");
   } finally {
     await host.harness.lifecycle.dispose();
   }
